@@ -137,7 +137,7 @@ export class RideSimulation {
   public setDriverKind(kind: DriverKind): void {
     this.selectedDriverKind = kind === 'neural' && this.neuralDescriptor ? 'neural' : 'classical';
 
-    if (!this.canRequest() && this.selectedDriverKind === this.activeDescriptor.kind) {
+    if (this.selectedDriverKind === this.activeDescriptor.kind) {
       this.driverChangePending = false;
 
       return;

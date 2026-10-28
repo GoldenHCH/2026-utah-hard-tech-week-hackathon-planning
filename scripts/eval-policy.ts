@@ -225,7 +225,7 @@ function main(): void {
       : `- Model: none found at \`${options.modelPath}\`; classical driver only`,
     '- Each run is a full ride through `RideDriver` on the SLC graph: home -> pickup -> destination -> home, window 9:00-17:00, request at 13:30, 0.02 s ticks, 20 min limit.',
     '- The neural driver runs behind the safety monitor (2.0 m cross-track, 45° heading, or stalled 3 s short of the stop; the classical expert itself peaks at 1.48 m and 40° in the demo ride\'s tight corners); a fallback hands the rest of that leg to the classical controller.',
-    '- The demo ride was seen in training. The held-out routes were never used for training.',
+    '- The demo ride was seen in training. The held-out pickup/drop-off pairs were never used for training, and no training ride leg shares more than 2 road segments with a held-out passenger leg (home legs still use the streets around the owner\'s home).',
     '- Oscillation counts steering sign changes per km (0.5° deadband). Stop error is the mean distance to the target at each arrival.',
     '',
     'Routes:',

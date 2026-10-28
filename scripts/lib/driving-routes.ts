@@ -43,6 +43,7 @@ const worldPath = new URL('../../public/data/slc-world.json', import.meta.url);
 const landmarkStandoffMeters = 8;
 const heldOutSeed = 20261028;
 const heldOutRouteCount = 6;
+const maxSharedDemoEdges = 2;
 const minHeldOutRideMeters = 800;
 const maxHeldOutRideMeters = 3000;
 const minHeldOutTripMeters = 400;
@@ -165,10 +166,30 @@ export function buildDemoRide(world: World): IDrivingRoute {
   };
 }
 
+function demoEdgeIds(map: ISlcMap, vehicleParameters: IVehicleParameters): Set<string> {
+  const demo = buildDemoRide(map.world);
+  const legs = planRideLegs(map.graph, demo, vehicleParameters) ?? [];
+  const edgeIds = new Set<string>();
+
+  for (const leg of legs) {
+    for (const edgeId of leg.edgeIds) {
+      edgeIds.add(edgeId);
+      const opposite = map.world.edgeById(Number(edgeId)).oppositeEdgeId;
+
+      if (opposite !== undefined) {
+        edgeIds.add(String(opposite));
+      }
+    }
+  }
+
+  return edgeIds;
+}
+
 export function buildHeldOutRoutes(map: ISlcMap, vehicleParameters: IVehicleParameters): IDrivingRoute[] {
   const random = createSeededRandom(heldOutSeed);
   const edges = pickableEdges(map.graph);
   const home = homeLocation(map.world);
+  const demoEdges = demoEdgeIds(map, vehicleParameters);
   const routes: IDrivingRoute[] = [];
   let attempts = 0;
 
@@ -190,6 +211,7 @@ export function buildHeldOutRoutes(map: ISlcMap, vehicleParameters: IVehiclePara
     const totalLengthMeters = legs.reduce((sum, leg) => sum + leg.path.totalLengthMeters, 0);
 
     const tripLengthMeters = legs[1]?.path.totalLengthMeters ?? 0;
+    const sharesDemoStreets = (legs[1]?.edgeIds ?? []).filter((edgeId) => demoEdges.has(edgeId)).length > maxSharedDemoEdges;
     const reusesStop = routes.some((route) =>
       [route.pickup.edgeId, route.destination.edgeId].some(
         (edgeId) => edgeId === pickup.edgeId || edgeId === destination.edgeId,
@@ -200,6 +222,7 @@ export function buildHeldOutRoutes(map: ISlcMap, vehicleParameters: IVehiclePara
       totalLengthMeters < minHeldOutRideMeters ||
       totalLengthMeters > maxHeldOutRideMeters ||
       tripLengthMeters < minHeldOutTripMeters ||
+      sharesDemoStreets ||
       reusesStop
     ) {
       continue;

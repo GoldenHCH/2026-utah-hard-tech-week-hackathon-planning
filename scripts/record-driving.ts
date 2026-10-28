@@ -66,7 +66,7 @@ const arrivalSpeedMps = 0.2;
 const gridRideShare = 0.25;
 const demoRideEvery = 10;
 const realHomeShare = 0.4;
-const maxHeldOutOverlapShare = 0.4;
+const maxSharedHeldOutEdgesPerLeg = 2;
 const minTrainingLegMeters = 300;
 const maxTrainingLegMeters = 1800;
 const startLateralOffsetMeters = 1.5;
@@ -118,20 +118,18 @@ function roundValue(value: number): number {
   return Math.round(value * featureDecimals) / featureDecimals;
 }
 
-function overlapsHeldOut(map: ISlcMap, pickup: IRoadLocation, destination: IRoadLocation, heldOut: Set<string>): boolean {
+function overlapsHeldOut(graph: IRoadGraph, home: IRoadLocation, pickup: IRoadLocation, destination: IRoadLocation, heldOut: Set<string>): boolean {
   if (heldOut.has(pickup.edgeId) || heldOut.has(destination.edgeId)) {
     return true;
   }
 
-  const leg = planLeg(map.graph, pickup, destination, 0, vehicleParameters);
+  const legs = planRideLegs(graph, { home, pickup, destination }, vehicleParameters);
 
-  if (!leg) {
+  if (!legs) {
     return true;
   }
 
-  const sharedCount = leg.edgeIds.filter((edgeId) => heldOut.has(edgeId)).length;
-
-  return sharedCount > leg.edgeIds.length * maxHeldOutOverlapShare;
+  return legs.some((leg) => leg.edgeIds.filter((edgeId) => heldOut.has(edgeId)).length > maxSharedHeldOutEdgesPerLeg);
 }
 
 function legLengthsInRange(graph: IRoadGraph, home: IRoadLocation, pickup: IRoadLocation, destination: IRoadLocation): boolean {
@@ -152,7 +150,7 @@ function pickSlcRide(map: ISlcMap, random: RandomSource, heldOut: Set<string>, r
     const pickup = randomRoadLocation(random, edges);
     const destination = randomRoadLocation(random, edges);
 
-    if (pickup.edgeId === destination.edgeId || overlapsHeldOut(map, pickup, destination, heldOut)) {
+    if (pickup.edgeId === destination.edgeId || overlapsHeldOut(map.graph, home, pickup, destination, heldOut)) {
       continue;
     }
 

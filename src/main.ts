@@ -4,8 +4,7 @@ import { poseAtLocation } from './autonomy/path';
 import type { IRoadLocation } from './autonomy/types';
 import { DemoScenario } from './integration/demo-scenario';
 import type { DemoStep } from './integration/demo-scenario';
-import { createNeuralPolicy } from './autonomy/learned/policy';
-import type { IDrivingPolicyModel } from './autonomy/learned/types';
+import { createNeuralPolicy, validateDrivingPolicyModel } from './autonomy/learned/policy';
 import { RideSimulation } from './integration/ride-simulation';
 import type { IRideSnapshot } from './integration/ride-simulation';
 import { describeRoadLocation, pickRoadLocation, roadLocationAtNode } from './integration/world-to-road-graph';
@@ -67,7 +66,7 @@ async function loadNeuralDescriptor(simulation: RideSimulation): Promise<boolean
       throw new Error(`HTTP ${response.status}`);
     }
 
-    const model = JSON.parse(await response.text()) as IDrivingPolicyModel;
+    const model = validateDrivingPolicyModel(JSON.parse(await response.text()));
     simulation.setNeuralDescriptor(createNeuralPolicy(model));
 
     return true;
@@ -96,7 +95,15 @@ async function bootstrap(): Promise<void> {
   const simulation = new RideSimulation(world);
   const neuralAvailable = await loadNeuralDescriptor(simulation);
   const driverToggle = new DriverToggle(hud.driverControlRoot);
-  driverToggle.setSelectHandler((kind) => simulation.setDriverKind(kind));
+  driverToggle.setSelectHandler((kind) => {
+    if (demo.isRunning()) {
+      showBusy(demoBusyMessage);
+
+      return;
+    }
+
+    simulation.setDriverKind(kind);
+  });
   const demo = new DemoScenario(simulation);
   const carState: CarState = { ...simulation.getSnapshot().car };
   const airportStop = landmarkStop(world, simulation, 'airport');
