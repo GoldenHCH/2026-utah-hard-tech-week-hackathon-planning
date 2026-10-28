@@ -3,8 +3,11 @@ import type { IControlOutput, IDrivablePath, IVehicleParameters } from '../types
 import type { ControlPolicy, ISafeguardedPolicy, ISafetyFallbackEvent, ISafetyMonitorOptions } from './types';
 
 export const defaultSafetyMonitorOptions: ISafetyMonitorOptions = {
-  maxCrossTrackErrorMeters: 1.5,
-  maxHeadingErrorRadians: (25 * Math.PI) / 180,
+  maxCrossTrackErrorMeters: 2,
+  maxHeadingErrorRadians: (45 * Math.PI) / 180,
+  stallSpeedMps: 0.1,
+  stallTickLimit: 150,
+  stallMinRemainingMeters: 3,
 };
 
 const commandTolerance = 1e-6;
@@ -40,11 +43,13 @@ export function createSafeguardedPolicy(
   const events: ISafetyFallbackEvent[] = [];
   let currentPath: IDrivablePath | null = null;
   let fallbackActive = false;
+  let stalledTicks = 0;
 
   const policy: ControlPolicy = (vehicle, path, profile, tracking, vehicleParameters) => {
     if (path !== currentPath) {
       currentPath = path;
       fallbackActive = false;
+      stalledTicks = 0;
     }
 
     if (fallbackActive) {
@@ -62,13 +67,17 @@ export function createSafeguardedPolicy(
       distanceAlongPathMeters: output.distanceAlongPathMeters,
       crossTrackErrorMeters: output.crossTrackErrorMeters,
     });
+    const isStalled = vehicle.speed < options.stallSpeedMps && output.remainingDistanceMeters > options.stallMinRemainingMeters;
+    stalledTicks = isStalled ? stalledTicks + 1 : 0;
     const reason =
       describeCommandProblem(output, vehicleParameters) ??
       (Math.abs(output.crossTrackErrorMeters) > options.maxCrossTrackErrorMeters
         ? `cross-track ${Math.abs(output.crossTrackErrorMeters).toFixed(2)} m`
         : Math.abs(headingErrorRadians) > options.maxHeadingErrorRadians
           ? `heading error ${(Math.abs(headingErrorRadians) * degreesPerRadian).toFixed(1)}°`
-          : null);
+          : stalledTicks >= options.stallTickLimit
+            ? `stalled ${output.remainingDistanceMeters.toFixed(0)} m before the stop`
+            : null);
 
     if (reason === null) {
       return output;
@@ -96,6 +105,7 @@ export function createSafeguardedPolicy(
       events.length = 0;
       fallbackActive = false;
       currentPath = null;
+      stalledTicks = 0;
     },
   };
 }

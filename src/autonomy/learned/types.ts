@@ -74,6 +74,9 @@ export interface ISafetyFallbackEvent {
 export interface ISafetyMonitorOptions {
   maxCrossTrackErrorMeters: number;
   maxHeadingErrorRadians: number;
+  stallSpeedMps: number;
+  stallTickLimit: number;
+  stallMinRemainingMeters: number;
   locateStreetName?: (point: IPoint) => string;
   onFallback?: (event: ISafetyFallbackEvent) => void;
 }
