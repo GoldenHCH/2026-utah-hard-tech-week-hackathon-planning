@@ -1,216 +1,269 @@
-import type { CarState, Point } from './simulation/types';
+import { buildRidePanelModel } from './app/ride-view';
+import type { IRideStop } from './app/ride-view';
+import { poseAtLocation } from './autonomy/path';
+import type { IRoadLocation } from './autonomy/types';
+import { DemoScenario } from './integration/demo-scenario';
+import type { DemoStep } from './integration/demo-scenario';
+import { RideSimulation } from './integration/ride-simulation';
+import type { IRideSnapshot } from './integration/ride-simulation';
+import { describeRoadLocation, pickRoadLocation, roadLocationAtNode } from './integration/world-to-road-graph';
+import type { CarState, LandmarkKind, Point } from './simulation/types';
 import { loadWorld } from './simulation/world';
 import type { World } from './simulation/world';
 import { Hud } from './rendering/hud';
 import { startWorldRenderer } from './rendering/world-renderer';
+import type { WorldRendererHandle } from './rendering/world-renderer';
 import { RidePanel } from './ui/ride-panel';
-import type { RidePanelModel, TimeScale } from './ui/ride-panel-model';
 
-const PREVIEW_SPEED_METERS_PER_SECOND = 11;
-const PREVIEW_TRAIL_SAMPLE_METERS = 2;
-const PREVIEW_START_FRACTION = 0.35;
-const METERS_PER_SECOND_TO_MPH = 2.23694;
-
-function createParkedCarState(world: World): CarState {
-  const parkingNode = world.nodeById(world.landmark('home').nodeId);
-  const outgoingEdge = world.outgoingEdges(parkingNode.id)[0];
-  const firstPoint = outgoingEdge?.points[0];
-  const secondPoint = outgoingEdge?.points[1];
-  const heading =
-    firstPoint && secondPoint ? Math.atan2(secondPoint[1] - firstPoint[1], secondPoint[0] - firstPoint[0]) : 0;
-  return { x: parkingNode.x, y: parkingNode.y, heading, speed: 0, steering: 0 };
+interface IAppState {
+  pickup: IRideStop | null;
+  dropoff: IRideStop | null;
+  showDecision: boolean;
+  showDemoSummary: boolean;
+  busyMessage: string | null;
+  busyUntilMilliseconds: number;
+  chaseCameraAuto: boolean;
+  wasDriving: boolean;
+  shownPlannedPath: readonly Point[] | null;
+  demoPins: 'none' | 'first-ride' | 'second-ride';
 }
 
-function findNodePath(world: World, fromNodeId: number, toNodeId: number): number[] {
-  const previousByNode = new Map<number, number>([[fromNodeId, fromNodeId]]);
-  const queue = [fromNodeId];
-  while (queue.length > 0) {
-    const nodeId = queue.shift()!;
-    if (nodeId === toNodeId) {
-      break;
-    }
-    for (const edge of world.outgoingEdges(nodeId)) {
-      if (!previousByNode.has(edge.to)) {
-        previousByNode.set(edge.to, nodeId);
-        queue.push(edge.to);
-      }
-    }
-  }
-  if (!previousByNode.has(toNodeId)) {
-    return [fromNodeId];
-  }
-  const path = [toNodeId];
-  while (path[0] !== fromNodeId) {
-    path.unshift(previousByNode.get(path[0]!)!);
-  }
-  return path;
+const landmarkStandoffMeters = 8;
+const busyMessageMilliseconds = 3000;
+const carBusyMessage = 'Car is on a trip.';
+const demoBusyMessage = 'Demo is running. Press Reset to pick your own ride.';
+const firstRideDemoSteps: readonly DemoStep[] = ['first-request', 'first-ride', 'advancing-clock'];
+
+function landmarkStop(world: World, simulation: RideSimulation, kind: LandmarkKind): IRideStop {
+  const landmark = world.landmark(kind);
+  const location = roadLocationAtNode(world, landmark.nodeId, landmarkStandoffMeters);
+
+  return roadStop(world, simulation, location, `${landmark.label} (${describeRoadLocation(world, location)})`);
 }
 
-function resamplePolyline(points: readonly Point[], spacingMeters: number): Point[] {
-  const samples: Point[] = [];
-  for (let index = 1; index < points.length; index++) {
-    const start = points[index - 1]!;
-    const end = points[index]!;
-    const length = Math.hypot(end[0] - start[0], end[1] - start[1]);
-    const steps = Math.max(1, Math.ceil(length / spacingMeters));
-    for (let step = 0; step < steps; step++) {
-      const fraction = step / steps;
-      samples.push([start[0] + (end[0] - start[0]) * fraction, start[1] + (end[1] - start[1]) * fraction]);
-    }
-  }
-  const last = points[points.length - 1];
-  if (last) {
-    samples.push(last);
-  }
-  return samples;
+function roadStop(world: World, simulation: RideSimulation, location: IRoadLocation, label?: string): IRideStop {
+  const pose = poseAtLocation(simulation.getGraph(), location);
+
+  return { location, point: [pose.x, pose.y], label: label ?? describeRoadLocation(world, location) };
 }
 
-function polylineLength(points: readonly Point[]): number {
-  let length = 0;
-  for (let index = 1; index < points.length; index++) {
-    length += Math.hypot(points[index]![0] - points[index - 1]![0], points[index]![1] - points[index - 1]![1]);
-  }
-  return length;
-}
-
-function createSampleModel(timeScale: TimeScale, chaseCameraAuto: boolean, nowSeconds: number): RidePanelModel {
-  return {
-    phase: 'to-destination',
-    hint: null,
-    busyMessage: 'Car is on a trip.',
-    pickupLabel: 'North Temple near 600 West',
-    dropoffLabel: '200 South near Main Street',
-    canRequest: false,
-    canReset: true,
-    canAdvanceClock: true,
-    isDriving: true,
-    decision: {
-      accepted: true,
-      headline: 'Ride accepted',
-      detail: 'The car can finish this trip and be home 2 h 14 min before the owner needs it.',
-      toPickupSeconds: 412,
-      toDestinationSeconds: 538,
-      toOwnerSeconds: 791,
-    },
-    steps: [
-      { key: 'requested', label: 'Requested', status: 'done', atSeconds: 13 * 3600 + 22 * 60 },
-      { key: 'to-pickup', label: 'To pickup', status: 'done', atSeconds: 13 * 3600 + 22 * 60 + 4 },
-      { key: 'boarding', label: 'Boarding', status: 'done', atSeconds: 13 * 3600 + 29 * 60 },
-      { key: 'to-destination', label: 'To destination', status: 'active', atSeconds: 13 * 3600 + 30 * 60 },
-      { key: 'completed', label: 'Completed', status: 'pending', atSeconds: null },
-      { key: 'returning', label: 'Returning home', status: 'pending', atSeconds: null },
-      { key: 'parked', label: 'Parked', status: 'pending', atSeconds: null },
-    ],
-    window: {
-      opensAtSeconds: 9 * 3600,
-      closesAtSeconds: 17 * 3600,
-      nowSeconds,
-      predictedReturnAtSeconds: 14 * 3600 + 31 * 60,
-      latestSafeReturnAtSeconds: 16 * 3600 + 45 * 60,
-      actualReturnAtSeconds: null,
-    },
-    timeScale,
-    chaseCameraAuto,
-    demo: { running: true, narration: 'The car checks the owner window before it accepts any ride.' },
-    summary: {
-      title: 'Last ride',
-      rows: [
-        { label: 'Distance', value: '3.42 km' },
-        { label: 'Mean cross-track', value: '0.18 m' },
-        { label: 'Returned', value: '11:58 AM' },
-        { label: 'Slack left', value: '4 h 47 min' },
-      ],
-    },
-  };
+function copyCarState(target: CarState, source: CarState): void {
+  target.x = source.x;
+  target.y = source.y;
+  target.heading = source.heading;
+  target.speed = source.speed;
+  target.steering = source.steering;
 }
 
 async function bootstrap(): Promise<void> {
   const hud = new Hud();
   hud.showLoading('Loading downtown Salt Lake City…');
   let world: World;
+
   try {
     world = await loadWorld();
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     hud.showError('The city map could not be loaded.', `${detail} Check that the dev server is running, then reload.`);
     console.error(error);
+
     return;
   }
-  const carState = createParkedCarState(world);
 
-  const airport = world.landmark('airport');
-  const venue = world.landmark('venue');
-  const plannedPath = world.polylineForNodes(findNodePath(world, airport.nodeId, venue.nodeId));
-  const routeSamples = resamplePolyline(plannedPath, PREVIEW_TRAIL_SAMPLE_METERS);
-  const routeLengthMeters = polylineLength(plannedPath);
-  const trail: Point[] = [];
-  let travelledMeters = routeLengthMeters * PREVIEW_START_FRACTION;
-  let timeScale: TimeScale = 1;
-  let chaseCameraAuto = true;
-  let nowSeconds = 13 * 3600 + 47 * 60;
+  const simulation = new RideSimulation(world);
+  const demo = new DemoScenario(simulation);
+  const carState: CarState = { ...simulation.getSnapshot().car };
+  const airportStop = landmarkStop(world, simulation, 'airport');
+  const venueStop = landmarkStop(world, simulation, 'venue');
+  const homeStop = roadStop(world, simulation, simulation.getSnapshot().home, world.landmark('home').label);
+  const state: IAppState = {
+    pickup: null,
+    dropoff: null,
+    showDecision: false,
+    showDemoSummary: false,
+    busyMessage: null,
+    busyUntilMilliseconds: 0,
+    chaseCameraAuto: true,
+    wasDriving: false,
+    shownPlannedPath: null,
+    demoPins: 'none',
+  };
+  let renderer: WorldRendererHandle | null = null;
 
-  const ridePanel = new RidePanel(hud.ridePanelRoot, {
-    onRequestRide: () => console.info('Request ride'),
-    onReset: () => console.info('Reset'),
-    onRunDemo: () => console.info('Run demo'),
-    onTimeScale: (scale) => {
-      timeScale = scale;
+  const setPins = (pickup: IRideStop | null, dropoff: IRideStop | null): void => {
+    state.pickup = pickup;
+    state.dropoff = dropoff;
+    renderer?.overlay.setPickup(pickup?.point ?? null);
+    renderer?.overlay.setDropoff(dropoff?.point ?? null);
+  };
+
+  const showBusy = (message: string): void => {
+    state.busyMessage = message;
+    state.busyUntilMilliseconds = performance.now() + busyMessageMilliseconds;
+  };
+
+  const handleGroundTap = (point: Point): void => {
+    const snapshot = simulation.getSnapshot();
+
+    if (demo.isRunning()) {
+      showBusy(demoBusyMessage);
+
+      return;
+    }
+
+    if (!snapshot.canRequest) {
+      showBusy(carBusyMessage);
+
+      return;
+    }
+
+    const picked = pickRoadLocation(world, point);
+    const stop: IRideStop = { location: picked.location, point: picked.snappedPoint, label: picked.description };
+
+    if (state.pickup === null || state.dropoff !== null) {
+      setPins(stop, null);
+      state.showDecision = false;
+      state.showDemoSummary = false;
+      state.demoPins = 'none';
+
+      if (renderer && renderer.getCameraMode() !== 'topdown') {
+        renderer.setCameraMode('topdown');
+      }
+
+      return;
+    }
+
+    setPins(state.pickup, stop);
+  };
+
+  const syncDemoPins = (): void => {
+    if (!state.showDemoSummary) {
+      return;
+    }
+
+    const step = demo.getStep();
+    const wanted = firstRideDemoSteps.includes(step) ? 'first-ride' : step === 'idle' ? 'none' : 'second-ride';
+
+    if (wanted === state.demoPins) {
+      return;
+    }
+
+    state.demoPins = wanted;
+
+    if (wanted === 'first-ride') {
+      setPins(airportStop, venueStop);
+    } else if (wanted === 'second-ride') {
+      setPins(homeStop, airportStop);
+    }
+  };
+
+  const syncOverlayAndCamera = (snapshot: IRideSnapshot): void => {
+    if (!renderer) {
+      return;
+    }
+
+    const shown = state.shownPlannedPath;
+    const plannedPathChanged =
+      shown === null || (snapshot.plannedPath !== shown && (snapshot.plannedPath.length > 0 || shown.length > 0));
+
+    if (plannedPathChanged) {
+      state.shownPlannedPath = snapshot.plannedPath;
+      renderer.overlay.setPlannedPath(snapshot.plannedPath);
+    }
+
+    renderer.overlay.setTrail(snapshot.trail);
+    const startedDriving = snapshot.isDriving && !state.wasDriving;
+    const parkedAfterDriving = state.wasDriving && snapshot.state === 'PARKED_AT_OWNER';
+    state.wasDriving = snapshot.isDriving;
+
+    if (startedDriving && state.chaseCameraAuto && snapshot.decision?.accepted === true) {
+      renderer.setCameraMode('chase');
+    }
+
+    if (parkedAfterDriving && state.chaseCameraAuto && renderer.getCameraMode() === 'chase') {
+      renderer.setCameraMode('topdown');
+    }
+  };
+
+  const panel = new RidePanel(hud.ridePanelRoot, {
+    onRequestRide: () => {
+      if (!state.pickup || !state.dropoff || demo.isRunning()) {
+        return;
+      }
+
+      simulation.requestRide(state.pickup.location, state.dropoff.location);
+      state.showDecision = true;
     },
-    onAdvanceClock: (seconds) => {
-      nowSeconds += seconds;
+    onReset: () => {
+      demo.stop();
+      simulation.reset();
+      renderer?.overlay.clear();
+      state.pickup = null;
+      state.dropoff = null;
+      state.showDecision = false;
+      state.showDemoSummary = false;
+      state.shownPlannedPath = null;
+      state.demoPins = 'none';
+      state.busyMessage = null;
+      renderer?.setCameraMode('topdown');
     },
+    onRunDemo: () => {
+      demo.start();
+      state.showDecision = true;
+      state.showDemoSummary = true;
+      state.demoPins = 'none';
+      state.busyMessage = null;
+    },
+    onTimeScale: (scale) => simulation.setTimeScale(scale),
+    onAdvanceClock: (seconds) => simulation.advanceClock(seconds),
     onChaseAutoToggle: (enabled) => {
-      chaseCameraAuto = enabled;
+      state.chaseCameraAuto = enabled;
+
+      if (enabled && state.wasDriving) {
+        renderer?.setCameraMode('chase');
+      }
     },
   });
 
-  const renderer = startWorldRenderer({
+  const handleFrame = (deltaSeconds: number): void => {
+    simulation.advance(deltaSeconds);
+
+    if (demo.isRunning()) {
+      demo.update();
+    }
+
+    syncDemoPins();
+    const snapshot = simulation.getSnapshot();
+    copyCarState(carState, snapshot.car);
+    syncOverlayAndCamera(snapshot);
+
+    if (state.busyMessage !== null && performance.now() > state.busyUntilMilliseconds) {
+      state.busyMessage = null;
+    }
+
+    hud.setTelemetry({ ...snapshot.telemetry, simTimeSeconds: snapshot.window.nowSeconds });
+    panel.render(
+      buildRidePanelModel({
+        snapshot,
+        pickup: state.pickup,
+        dropoff: state.dropoff,
+        showDecision: state.showDecision,
+        busyMessage: state.busyMessage,
+        chaseCameraAuto: state.chaseCameraAuto,
+        demoRunning: demo.isRunning(),
+        demoNarration: demo.getNarration(),
+        demoSummary: state.showDemoSummary ? demo.getSummary() : null,
+      }),
+    );
+  };
+
+  renderer = startWorldRenderer({
     world: world.data,
     carState,
     hud,
-    onGroundTap: (point) => {
-      const node = world.nearestNode(point);
-      renderer.overlay.setDropoff([node.x, node.y]);
-    },
-    onFrame: (deltaSeconds) => {
-      const simulatedSeconds = deltaSeconds * timeScale;
-      nowSeconds += simulatedSeconds;
-      travelledMeters = Math.min(routeLengthMeters, travelledMeters + PREVIEW_SPEED_METERS_PER_SECOND * simulatedSeconds);
-      const sampleIndex = Math.min(
-        routeSamples.length - 1,
-        Math.floor((travelledMeters / routeLengthMeters) * (routeSamples.length - 1)),
-      );
-      while (trail.length <= sampleIndex) {
-        trail.push(routeSamples[trail.length]!);
-      }
-      const current = routeSamples[sampleIndex]!;
-      const next = routeSamples[Math.min(sampleIndex + 1, routeSamples.length - 1)]!;
-      carState.x = current[0];
-      carState.y = current[1];
-      if (next !== current) {
-        carState.heading = Math.atan2(next[1] - current[1], next[0] - current[0]);
-      }
-      carState.speed = travelledMeters < routeLengthMeters ? PREVIEW_SPEED_METERS_PER_SECOND : 0;
-      renderer.overlay.setTrail(trail);
-      ridePanel.render(createSampleModel(timeScale, chaseCameraAuto, nowSeconds));
-      hud.setTelemetry({
-        speedMph: carState.speed * METERS_PER_SECOND_TO_MPH,
-        steeringDegrees: -3.4,
-        crossTrackNowMeters: 0.12,
-        crossTrackMeanMeters: 0.18,
-        crossTrackMaxMeters: 0.61,
-        routeLengthMeters,
-        simTimeSeconds: nowSeconds,
-        timeScale,
-      });
-    },
+    onGroundTap: handleGroundTap,
+    onFrame: handleFrame,
   });
-
-  const airportNode = world.nodeById(airport.nodeId);
-  const venueNode = world.nodeById(venue.nodeId);
-  renderer.overlay.setPickup([airportNode.x, airportNode.y]);
-  renderer.overlay.setDropoff([venueNode.x, venueNode.y]);
-  renderer.overlay.setPlannedPath(plannedPath);
   hud.hideStatus();
 }
 
