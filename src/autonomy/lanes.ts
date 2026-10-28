@@ -52,6 +52,7 @@ const turnClearanceMeters = 15;
 const routeEndClearanceMeters = 5;
 const holdSearchStepMeters = 0.125;
 const stepPaddingMeters = 10;
+const minimumStepEaseMeters = 8;
 const holdDividerClearanceMeters = 0.5;
 const terminalReachMeters = 10;
 
@@ -302,6 +303,7 @@ function smoothStraightSteps(edges: IRoadEdge[], plans: IEdgeLanePlan[], turns: 
     [Number.NEGATIVE_INFINITY, routeEndClearanceMeters],
     [routeLength - routeEndClearanceMeters, Number.POSITIVE_INFINITY],
   ];
+  const turnBlocked: [number, number][] = [];
   const steps: IRouteStep[] = [];
 
   plans.forEach((plan, planIndex) => {
@@ -316,7 +318,7 @@ function smoothStraightSteps(edges: IRoadEdge[], plans: IEdgeLanePlan[], turns: 
     }
 
     if (turns[planIndex] !== 'straight') {
-      blocked.push([junctionAt - turnClearanceMeters, junctionAt + turnClearanceMeters]);
+      turnBlocked.push([junctionAt - turnClearanceMeters, junctionAt + turnClearanceMeters]);
 
       return;
     }
@@ -337,7 +339,8 @@ function smoothStraightSteps(edges: IRoadEdge[], plans: IEdgeLanePlan[], turns: 
 
       return start >= fromMeters - 1e-6 && end <= toMeters + 1e-6;
     });
-  const groups = groupSteps(steps, blocked).flatMap((group): IStepGroup[] => {
+  const allBlocked = [...blocked, ...turnBlocked];
+  const groups = groupSteps(steps, allBlocked).flatMap((group): IStepGroup[] => {
     const first = group[0];
     const last = group[group.length - 1];
 
@@ -349,7 +352,7 @@ function smoothStraightSteps(edges: IRoadEdge[], plans: IEdgeLanePlan[], turns: 
 
     return holdOffset === null ? group.map((step) => ({ steps: [step], holdOffset: null })) : [{ steps: group, holdOffset }];
   });
-  const transitions = planStepTransitions(groups, blocked);
+  const transitions = planStepTransitions(groups, allBlocked, blocked);
 
   return plans.map((plan, planIndex) =>
     transitions.reduce((current, transition) => applyTransition(current, transition, toRoute(planIndex, plan.fromDistanceMeters)), plan),
@@ -412,7 +415,11 @@ function chooseHoldOffset(heldEdges: IRoadEdge[], fromOffset: number, toOffset: 
   return best?.offset ?? null;
 }
 
-function planStepTransitions(groups: IStepGroup[], blocked: [number, number][]): IRouteTransition[] {
+function planStepTransitions(
+  groups: IStepGroup[],
+  blocked: [number, number][],
+  hardBlocked: [number, number][],
+): IRouteTransition[] {
   return groups.flatMap((group, groupIndex) => {
     const first = group.steps[0];
     const last = group.steps[group.steps.length - 1];
@@ -423,20 +430,25 @@ function planStepTransitions(groups: IStepGroup[], blocked: [number, number][]):
 
     const previousEnd = groups[groupIndex - 1]?.steps.at(-1)?.atMeters ?? Number.NEGATIVE_INFINITY;
     const nextStart = groups[groupIndex + 1]?.steps[0]?.atMeters ?? Number.POSITIVE_INFINITY;
-    const roomBefore = Math.max(
-      0,
-      Math.min(
-        (first.atMeters - previousEnd) / 2,
-        ...blocked.map(([start, end]) => (start <= first.atMeters ? Math.max(0, first.atMeters - end) : Number.POSITIVE_INFINITY)),
+    const roomWithin = (limits: [number, number][]): [number, number] => [
+      Math.max(
+        0,
+        Math.min(
+          (first.atMeters - previousEnd) / 2,
+          ...limits.map(([start, end]) => (start <= first.atMeters ? Math.max(0, first.atMeters - end) : Number.POSITIVE_INFINITY)),
+        ),
       ),
-    );
-    const roomAfter = Math.max(
-      0,
-      Math.min(
-        (nextStart - last.atMeters) / 2,
-        ...blocked.map(([start, end]) => (end >= last.atMeters ? Math.max(0, start - last.atMeters) : Number.POSITIVE_INFINITY)),
+      Math.max(
+        0,
+        Math.min(
+          (nextStart - last.atMeters) / 2,
+          ...limits.map(([start, end]) => (end >= last.atMeters ? Math.max(0, start - last.atMeters) : Number.POSITIVE_INFINITY)),
+        ),
       ),
-    );
+    ];
+    const clearRoom = roomWithin(blocked);
+    const [roomBefore, roomAfter] =
+      clearRoom[0] + clearRoom[1] + last.atMeters - first.atMeters < minimumStepEaseMeters ? roomWithin(hardBlocked) : clearRoom;
     if (group.holdOffset !== null) {
       return holdTransitions(first, last, group.holdOffset, roomBefore, roomAfter);
     }

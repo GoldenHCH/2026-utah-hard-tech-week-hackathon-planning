@@ -21,6 +21,7 @@ export interface ILaneAudit {
   unassignedMeters: number;
   unsampledTurns: string[];
   clearanceViolations: string[];
+  blendsInJunctions: string[];
 }
 
 interface IEdgeMeasure {
@@ -109,6 +110,7 @@ export function auditLaneDiscipline(graph: IRoadGraph, plans: IEdgeLanePlan[], p
     unassignedMeters: 0,
     unsampledTurns: [],
     clearanceViolations: [],
+    blendsInJunctions: [],
   };
   let planIndex = 0;
 
@@ -201,11 +203,18 @@ export function auditLaneDiscipline(graph: IRoadGraph, plans: IEdgeLanePlan[], p
     const arrivesByTurn = isJunctionTurn(plans[index - 1]?.turn);
     const leavesByTurn = isJunctionTurn(plan.turn);
 
+    const blendWindows = laneBlendWindows(plan);
+
     laneChangeWindows(plan).forEach((window) => {
+      const isBlend = blendWindows.some(
+        (blend) => blend.fromDistanceMeters <= window.fromDistanceMeters + 1e-6 && blend.toDistanceMeters >= window.toDistanceMeters - 1e-6,
+      );
       const tooEarly = arrivesByTurn && window.fromDistanceMeters < plan.fromDistanceMeters + junctionClearanceMeters - 1e-6;
       const tooLate = leavesByTurn && window.toDistanceMeters > plan.toDistanceMeters - junctionClearanceMeters + 1e-6;
 
-      if (tooEarly || tooLate) {
+      if ((tooEarly || tooLate) && isBlend) {
+        audit.blendsInJunctions.push(`edge ${plan.edgeId}`);
+      } else if (tooEarly || tooLate) {
         audit.clearanceViolations.push(
           `edge ${plan.edgeId} changes lanes ${window.fromDistanceMeters.toFixed(1)}-${window.toDistanceMeters.toFixed(1)} m of ${plan.fromDistanceMeters.toFixed(1)}-${plan.toDistanceMeters.toFixed(1)} m`,
         );

@@ -294,7 +294,8 @@ function checkLaneDiscipline(world: World): void {
   record(
     'Lane changes stay out of junctions',
     clearanceViolations.length === 0,
-    `${clearanceViolations.length} lane changes within 7 m of a turning junction${clearanceViolations[0] ? ` (first: ${clearanceViolations[0]})` : ''}`,
+    `${clearanceViolations.length} turn-lane changes within 7 m of a turning junction${clearanceViolations[0] ? ` (first: ${clearanceViolations[0]})` : ''} | ` +
+      `${rides.reduce((sum, ride) => sum + ride.audit.blendsInJunctions.length, 0)} straight-junction blends with no room outside a turn zone`,
   );
   record('Right turns start from the rightmost lane', rightTotal > 0 && rightCorrect === rightTotal, `${rightCorrect}/${rightTotal} turns`);
   record(
