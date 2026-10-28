@@ -1,4 +1,4 @@
-import { locateOnEdge } from '../autonomy/path';
+import { locateOnEdge, poseAtLocation } from '../autonomy/path';
 import type { IRoadEdge, IRoadGraph, IRoadLocation, IVehicleState } from '../autonomy/types';
 import type { CarState, HighwayType, Point, WorldEdge } from '../simulation/types';
 import type { World } from '../simulation/world';
@@ -99,13 +99,24 @@ function findCrossStreetName(world: World, edge: WorldEdge, startNodeIds: readon
 export function pickRoadLocation(world: World, point: Point): IPickedRoadLocation {
   const graph = buildRoadGraph(world);
   const nearest = world.nearestEdge(point);
-  const location = locateOnEdge(graph, String(nearest.edge.id), { x: nearest.point[0], y: nearest.point[1] });
+  const snappedPosition = { x: nearest.point[0], y: nearest.point[1] };
+  const candidateEdges =
+    nearest.edge.oppositeEdgeId === undefined ? [nearest.edge] : [nearest.edge, world.edgeById(nearest.edge.oppositeEdgeId)];
+  const candidates = candidateEdges.map((edge) => {
+    const location = locateOnEdge(graph, String(edge.id), snappedPosition);
+    const lanePose = poseAtLocation(graph, location);
+
+    return { edge, location, laneDistanceMeters: Math.hypot(lanePose.x - point[0], lanePose.y - point[1]) };
+  });
+  const chosen = candidates.reduce((best, candidate) =>
+    candidate.laneDistanceMeters < best.laneDistanceMeters ? candidate : best,
+  );
 
   return {
-    location,
-    edge: nearest.edge,
+    location: chosen.location,
+    edge: chosen.edge,
     snappedPoint: nearest.point,
-    description: describeRoadLocation(world, location),
+    description: describeRoadLocation(world, chosen.location),
   };
 }
 

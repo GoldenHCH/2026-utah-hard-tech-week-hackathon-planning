@@ -289,7 +289,7 @@ body,
   background: #b91c1c;
 }
 
-@media (min-width: 641px) {
+@media (min-width: 821px) {
   .toolbar {
     left: calc((100% - var(--ride-panel-width) - var(--ride-panel-gap)) / 2);
   }
@@ -846,7 +846,7 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 820px) {
   .hud-panel {
     top: 8px;
     left: 8px;

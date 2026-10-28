@@ -43,7 +43,8 @@ export class DemoScenario {
   private readonly simulation: RideSimulation;
   private step: DemoStep = 'idle';
   private narration = 'Press start to run the demo.';
-  private holdUntilSimSeconds = 0;
+  private holdRemainingRealSeconds = 0;
+  private holdLastSimSeconds = 0;
   private firstDecision: IRideDecision | null = null;
   private secondDecision: IRideDecision | null = null;
   private firstRideSummary: IFirstRideSummary | null = null;
@@ -228,11 +229,16 @@ export class DemoScenario {
   }
 
   private holdFrom(snapshot: IRideSnapshot): void {
-    this.holdUntilSimSeconds = snapshot.telemetry.simTimeSeconds + holdRealSeconds * snapshot.telemetry.timeScale;
+    this.holdRemainingRealSeconds = holdRealSeconds;
+    this.holdLastSimSeconds = snapshot.telemetry.simTimeSeconds;
   }
 
   private holdElapsed(snapshot: IRideSnapshot): boolean {
-    return snapshot.telemetry.simTimeSeconds >= this.holdUntilSimSeconds;
+    const simDeltaSeconds = snapshot.telemetry.simTimeSeconds - this.holdLastSimSeconds;
+    this.holdLastSimSeconds = snapshot.telemetry.simTimeSeconds;
+    this.holdRemainingRealSeconds -= simDeltaSeconds / snapshot.telemetry.timeScale;
+
+    return this.holdRemainingRealSeconds <= 0;
   }
 }
 

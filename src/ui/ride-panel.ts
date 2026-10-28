@@ -123,6 +123,7 @@ export class RidePanel {
       const expanded = this.root.dataset['expanded'] !== 'true';
       this.root.dataset['expanded'] = String(expanded);
       this.sheetHandle.setAttribute('aria-expanded', String(expanded));
+      this.sheetHandle.setAttribute('aria-label', expanded ? 'Collapse ride details' : 'Expand ride details');
     });
     this.requestButton.addEventListener('click', () => handlers.onRequestRide());
     this.resetButton.addEventListener('click', () => handlers.onReset());

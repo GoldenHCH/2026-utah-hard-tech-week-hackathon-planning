@@ -68,6 +68,7 @@ const idleClockStepSeconds = 1;
 const settleTickLimit = 1000;
 const trailSpacingMeters = 1;
 const trailPointLimit = 20000;
+const homeStandoffMeters = 8;
 const metersPerSecondToMph = 2.2369362920544;
 const drivingStates: readonly RideState[] = ['DRIVING_TO_PICKUP', 'DRIVING_TO_DESTINATION', 'RETURNING_TO_OWNER'];
 const clockAdvanceStates: readonly RideState[] = ['OWNER_WINDOW_OPEN', 'PARKED_AT_OWNER'];
@@ -95,7 +96,7 @@ export class RideSimulation {
     this.world = world;
     this.graph = buildRoadGraph(world);
     this.options = { ...defaultRideSimulationOptions, ...options };
-    this.home = roadLocationAtNode(world, world.landmark('home').nodeId);
+    this.home = roadLocationAtNode(world, world.landmark('home').nodeId, homeStandoffMeters);
     this.timeScale = this.options.timeScale;
     this.driver = this.createDriver();
     this.restoreStartClock();
@@ -130,14 +131,11 @@ export class RideSimulation {
   public requestRide(pickup: IRoadLocation, destination: IRoadLocation): IRideDecision {
     this.rideCounter += 1;
     const wasRequestable = this.canRequest();
-
-    if (wasRequestable) {
-      this.resetCrossTrack();
-    }
-
     const decision = this.driver.requestRide({ id: `ride-${this.rideCounter}`, pickup, destination });
 
     if (wasRequestable && decision.accepted) {
+      this.resetCrossTrack();
+      this.resetTrail();
       this.routeLengthMeters = this.measureRouteLength(pickup, destination);
     }
 
@@ -213,6 +211,10 @@ export class RideSimulation {
   private restoreStartClock(): void {
     this.fastForwardTo(this.options.startClockSeconds);
     this.startedAtSeconds = this.driver.getTimeSeconds();
+    this.resetTrail();
+  }
+
+  private resetTrail(): void {
     const vehicle = this.driver.getVehicle();
     this.trail = [[vehicle.x, vehicle.y]];
   }

@@ -82,8 +82,8 @@ export class Hud {
     this.fpsValue.textContent = String(Math.round(framesPerSecond));
   }
 
-  setTelemetry(telemetry: TelemetryView): void {
-    this.setText(this.clockValue, formatClock(telemetry.simTimeSeconds));
+  setTelemetry(telemetry: TelemetryView, clockSecondsOfDay: number): void {
+    this.setText(this.clockValue, formatClock(clockSecondsOfDay));
     this.setText(this.timeScaleValue, `${telemetry.timeScale}×`);
     this.setText(this.speedValue, `${Math.round(telemetry.speedMph)} mph`);
     this.setText(this.steeringValue, formatSignedDegrees(telemetry.steeringDegrees));

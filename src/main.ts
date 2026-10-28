@@ -241,7 +241,7 @@ async function bootstrap(): Promise<void> {
       state.busyMessage = null;
     }
 
-    hud.setTelemetry({ ...snapshot.telemetry, simTimeSeconds: snapshot.window.nowSeconds });
+    hud.setTelemetry(snapshot.telemetry, snapshot.window.nowSeconds);
     panel.render(
       buildRidePanelModel({
         snapshot,
