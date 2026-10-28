@@ -7,7 +7,33 @@
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div id="scene-root" class="scene-root"></div>
+
+      <section class="hud-panel" aria-label="Simulation status">
+        <h1 class="hud-title">Veylo <span>Downtown SLC</span></h1>
+        <dl class="hud-stats">
+          <div><dt>View</dt><dd id="hud-view">Orbit</dd></div>
+          <div><dt>FPS</dt><dd id="hud-fps">–</dd></div>
+          <div><dt>Nodes</dt><dd id="hud-nodes">–</dd></div>
+          <div><dt>Edges</dt><dd id="hud-edges">–</dd></div>
+          <div><dt>Buildings</dt><dd id="hud-buildings">–</dd></div>
+        </dl>
+      </section>
+
+      <div id="pick-readout" class="pick-readout" role="status" hidden></div>
+
+      <nav class="toolbar" aria-label="View controls">
+        <button type="button" data-camera-mode="orbit" aria-pressed="true">Orbit<kbd>1</kbd></button>
+        <button type="button" data-camera-mode="chase" aria-pressed="false">Chase<kbd>2</kbd></button>
+        <button type="button" data-camera-mode="topdown" aria-pressed="false">Top-down<kbd>3</kbd></button>
+        <button type="button" id="graph-toggle" class="toolbar-graph" aria-pressed="false">Graph<kbd>G</kbd></button>
+      </nav>
+
+      <div id="status-overlay" class="status-overlay" role="status" data-state="loading">Loading…</div>
+
+      <footer class="attribution">© OpenStreetMap contributors</footer>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
