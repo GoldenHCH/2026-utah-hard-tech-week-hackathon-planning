@@ -2,7 +2,7 @@
 
 Most privately owned cars sit parked most of the day. Veylo lets the owner's own car drive itself as a robotaxi during that idle window and always brings it home before the owner needs it. This repo is a browser 3D simulation of that car on real downtown Salt Lake City streets: it plans its route, drives the ride with a neural network trained this week, checks every request against the owner's schedule, and declines the ones that would bring it home late.
 
-**Live demo:** <!-- LIVE_URL -->
+**Live demo:** [veylo-slc-sim.vercel.app](https://veylo-slc-sim.vercel.app)
 
 Open on a phone or a laptop; no install.
 
