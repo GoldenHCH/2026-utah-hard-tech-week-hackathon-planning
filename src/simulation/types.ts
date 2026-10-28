@@ -23,6 +23,7 @@ export interface WorldEdge {
   readonly width: number;
   readonly length: number;
   readonly points: readonly Point[];
+  readonly oppositeEdgeId?: number;
 }
 
 export interface Building {

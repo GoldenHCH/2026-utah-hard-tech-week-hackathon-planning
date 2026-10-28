@@ -6,6 +6,28 @@ Agent rules, prompts, and templates for building winning hackathon projects fast
 
 > **Using a different framework?** Keep `rules/hackathon.md`, `rules/ai.md`, `rules/git.md`, the agent workflow in `AGENTS.md`, the prompts, and the templates — those are framework-agnostic. Then rewrite or replace `angular.md`, `scss.md`, `ui.md`, and `firebase.md` for your stack (e.g., `react.md`, `tailwind.md`, `supabase.md`), adjust `typescript.md` as needed, and update the rule-file table in `AGENTS.md` to match.
 
+## Simulation environment
+
+The Veylo demo drives a car on real downtown Salt Lake City streets in the browser (Vite + TypeScript + Three.js).
+
+- **Data source:** © OpenStreetMap contributors, via Overpass API. Raw downloads are committed in `data/osm/` (roads, building tags, building footprints) for the box south 40.755, west -111.910, north 40.775, east -111.875. The demo never calls Overpass at runtime.
+- **Preprocessing (`scripts/build-world.ts`):** projects lat/lon to local metres around (40.765, -111.8925) with x east and y north. It turns road ways into a directed graph: intersections become nodes, interior OSM nodes become polyline points, `oneway` is respected and two-way streets get one edge per direction. It snaps nodes within 2 m, clips to the box, and keeps only the largest strongly connected component. Buildings become counter-clockwise footprints with heights from `height`, else `building:levels` × 3.5 m, else a default per building type. Three landmarks are found by name in the data: the Delta Center venue, the west end of North Temple (toward the airport) and the owner's home. The output is `public/data/slc-world.json`, typed by `src/simulation/types.ts`.
+- **Run it:**
+
+```bash
+npm install
+```
+
+```bash
+npm run dev
+```
+
+```bash
+npm run build-world
+```
+
+`npm run build-world` works offline from the committed data. To refresh the raw data (needs network), run `npm run fetch-osm -- data/osm` (optionally followed by `roads`, `building-tags` or `buildings`).
+
 ## Use it tonight
 
 1. Click **Use this template** (or copy the files into your project).
