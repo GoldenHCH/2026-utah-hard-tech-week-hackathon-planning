@@ -39,6 +39,8 @@ const shortEdgeMeters = 2 * minimumLaneChangeMeters;
 const laneMergeMeters = 2.5;
 const uTurnConnectorMeters = 25;
 const uTurnMinimumRadiusMeters = 4.5;
+const junctionClearanceMeters = 7;
+const minimumCorridorMeters = 12;
 const straightTransitionMeters = 50;
 const stepMergeMeters = 60;
 const turnClearanceMeters = 15;
@@ -133,7 +135,7 @@ function planLanePass(
     const connectorSpan = spans[edgeIndex - 1];
     const connectorLength = connectorSpan ? connectorSpan.toDistance - connectorSpan.fromDistance : Number.POSITIVE_INFINITY;
     const firstTurnExit = plans[edgeIndex - 2]?.keyframes.at(-1)?.offsetMeters;
-    const entryOffset =
+    const turnEntryOffset =
       (arrivalTurn === 'left' || arrivalTurn === 'right') &&
       turns[edgeIndex - 2] === arrivalTurn &&
       connectorLength < uTurnConnectorMeters &&
@@ -141,6 +143,13 @@ function planLanePass(
         ? doubleTurnEntryOffset(arrivalTurn, laneOffsets, connectorLength, firstTurnExit)
         : entryLaneOffset(arrivalTurn, laneOffsets, previousExitOffset);
     const exitTarget = exitTargets[edgeIndex] ?? null;
+    const arrivesByTurn = isJunctionTurn(arrivalTurn);
+    const entryClearance = arrivesByTurn ? junctionClearanceMeters : 0;
+    const exitClearance = isJunctionTurn(turn) ? junctionClearanceMeters : 0;
+    const corridorMeters = span.toDistance - span.fromDistance - entryClearance - exitClearance;
+    const entersInExitLane =
+      arrivesByTurn && exitTarget !== null && Math.abs(exitTarget - turnEntryOffset) > sameOffsetMeters && corridorMeters < minimumCorridorMeters;
+    const entryOffset = entersInExitLane && exitTarget !== null ? exitTarget : turnEntryOffset;
     const cruiseOffset = nearestOffset(
       laneOffsets,
       exitTarget === null ? entryOffset : entryOffset + Math.sign(exitTarget - entryOffset) * tieBreakMeters,
@@ -158,6 +167,8 @@ function planLanePass(
         arrivalTurn === 'straight' ? cruiseOffset : entryOffset,
         cruiseOffset,
         exitOffset,
+        entryClearance,
+        exitClearance,
       ),
     });
     previousExitOffset = exitOffset;
@@ -480,6 +491,10 @@ function planExitTargets(laneSets: number[][], turns: LaneTurn[], spanLengths: n
   return targets;
 }
 
+function isJunctionTurn(turn: LaneTurn | undefined): boolean {
+  return turn === 'left' || turn === 'right' || turn === 'u-turn';
+}
+
 function doubleTurnEntryOffset(turn: 'left' | 'right', laneOffsets: number[], connectorLength: number, firstTurnExit: number): number {
   const fromMatchingLane = turn === 'left' ? laneOffsets : [...laneOffsets].reverse();
   const inward = (offset: number): number => (turn === 'left' ? -offset : offset);
@@ -525,10 +540,12 @@ function buildKeyframes(
   entryOffset: number,
   cruiseOffset: number,
   exitOffset: number,
+  entryClearance: number,
+  exitClearance: number,
 ): ILaneKeyframe[] {
   const length = toDistance - fromDistance;
   const keyframes: ILaneKeyframe[] = [{ distanceAlongEdgeMeters: fromDistance, offsetMeters: entryOffset }];
-  let settledFrom = fromDistance;
+  let settledFrom = fromDistance + Math.min(entryClearance, length / 2);
 
   if (Math.abs(entryOffset - cruiseOffset) > sameOffsetMeters) {
     settledFrom = fromDistance + Math.min(laneShiftMeters(entryOffset, cruiseOffset, entryBlendMeters), entryBlendShare * length);
@@ -536,7 +553,10 @@ function buildKeyframes(
   }
 
   if (Math.abs(cruiseOffset - exitOffset) > sameOffsetMeters) {
-    const holdMeters = Math.min(clamp(junctionHoldShare * length, minimumJunctionHoldMeters, maximumJunctionHoldMeters), length / 4);
+    const holdMeters = Math.max(
+      Math.min(clamp(junctionHoldShare * length, minimumJunctionHoldMeters, maximumJunctionHoldMeters), length / 4),
+      Math.min(exitClearance, length / 2),
+    );
     const changeEnd = Math.max(settledFrom, toDistance - holdMeters);
     const changeLength = Math.min(
       laneShiftMeters(cruiseOffset, exitOffset, minimumLaneChangeMeters),

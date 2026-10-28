@@ -1,5 +1,5 @@
 import { computeControl } from '../src/autonomy/controller';
-import { laneDividerOffsets, travelLaneOffsets } from '../src/autonomy/lanes';
+import { laneChangeWindows, laneDividerOffsets, travelLaneOffsets } from '../src/autonomy/lanes';
 import { buildDrivablePath, buildLanePath, defaultPathBuildOptions } from '../src/autonomy/path';
 import { planRoute, planTrip } from '../src/autonomy/planner';
 import { RideDriver } from '../src/autonomy/ride';
@@ -850,6 +850,28 @@ function main(): void {
         result.maxCrossTrackMeters < 1 &&
         result.finalDistanceMeters <= 2,
       `${lanePath.strategy} | enters the 4-lane road at ${entryOffset.toFixed(2)} m (leftmost ${leftmostOffset.toFixed(2)} m) | ` +
+        `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | stop ${result.finalDistanceMeters.toFixed(2)} m from end`,
+    );
+  });
+
+  safely('No lane change inside junctions on a 10 m connector', () => {
+    const connectorEdges: IRoadEdge[] = [
+      { ...makeEdge('J-east', 'j0', 'j1', [{ x: 0, y: 0 }, { x: 200, y: 0 }], true), lanes: 4, width: 14 },
+      { ...makeEdge('J-north', 'j1', 'j2', [{ x: 200, y: 0 }, { x: 200, y: 10 }], true), lanes: 4, width: 14 },
+      { ...makeEdge('J-east-2', 'j2', 'j3', [{ x: 200, y: 10 }, { x: 400, y: 10 }], true), lanes: 4, width: 14 },
+    ];
+    const lanePath = buildLanePath(graphFromEdges(connectorEdges), ['J-east', 'J-north', 'J-east-2'], {
+      startDistanceMeters: 20,
+      endDistanceMeters: 180,
+    });
+    const connectorPlan = lanePath.lanePlans[1];
+    const changesOnConnector = connectorPlan ? laneChangeWindows(connectorPlan).length : Number.NaN;
+    const connectorOffset = connectorPlan?.keyframes[0]?.offsetMeters ?? Number.NaN;
+    const result = drivePath(lanePath.path, checkDt);
+    record(
+      'No lane change inside junctions on a 10 m connector',
+      changesOnConnector === 0 && result.maxCrossTrackMeters < 1 && result.finalDistanceMeters <= 2,
+      `${lanePath.strategy} | connector between a left and a right turn: ${changesOnConnector} lane changes, held at ${connectorOffset.toFixed(2)} m | ` +
         `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | stop ${result.finalDistanceMeters.toFixed(2)} m from end`,
     );
   });
