@@ -1,5 +1,8 @@
 import { buildTripPath } from '../autonomy/path';
 import { planTrip } from '../autonomy/planner';
+import { classicalPolicyDescriptor } from '../autonomy/learned/policy';
+import { createSafeguardedPolicy } from '../autonomy/learned/safety';
+import type { DriverKind, IControlPolicyDescriptor, IDriverStatus, ISafeguardedPolicy } from '../autonomy/learned/types';
 import { RideDriver } from '../autonomy/ride';
 import type { IRideDecision, ITimelineEntry, RideState } from '../autonomy/ride';
 import type { IRoadGraph, IRoadLocation } from '../autonomy/types';
@@ -42,6 +45,7 @@ export interface IRideSnapshot {
   canRequest: boolean;
   canAdvanceClock: boolean;
   home: IRoadLocation;
+  driver: IDriverStatus;
 }
 
 export interface IRideSimulationOptions {
@@ -69,6 +73,7 @@ const settleTickLimit = 1000;
 const trailSpacingMeters = 1;
 const trailPointLimit = 20000;
 const homeStandoffMeters = 8;
+const unnamedStreetLabel = 'an unnamed street';
 const metersPerSecondToMph = 2.2369362920544;
 const drivingStates: readonly RideState[] = ['DRIVING_TO_PICKUP', 'DRIVING_TO_DESTINATION', 'RETURNING_TO_OWNER'];
 const clockAdvanceStates: readonly RideState[] = ['OWNER_WINDOW_OPEN', 'PARKED_AT_OWNER'];
@@ -79,6 +84,11 @@ export class RideSimulation {
   private readonly options: IRideSimulationOptions;
   private readonly home: IRoadLocation;
   private driver: RideDriver;
+  private neuralDescriptor: IControlPolicyDescriptor | null = null;
+  private selectedDriverKind: DriverKind = 'classical';
+  private activeDescriptor: IControlPolicyDescriptor = classicalPolicyDescriptor;
+  private safeguardedPolicy: ISafeguardedPolicy | null = null;
+  private driverChangePending = false;
   private timeScale: TimeScale;
   private accumulatorSeconds = 0;
   private rideCounter = 0;
@@ -118,7 +128,46 @@ export class RideSimulation {
     this.timeScale = scale;
   }
 
+  public setNeuralDescriptor(descriptor: IControlPolicyDescriptor | null): void {
+    this.neuralDescriptor = descriptor;
+    this.selectedDriverKind = descriptor ? 'neural' : 'classical';
+    this.applyDriverChoice();
+  }
+
+  public setDriverKind(kind: DriverKind): void {
+    this.selectedDriverKind = kind === 'neural' && this.neuralDescriptor ? 'neural' : 'classical';
+
+    if (!this.canRequest() && this.selectedDriverKind === this.activeDescriptor.kind) {
+      this.driverChangePending = false;
+
+      return;
+    }
+
+    this.applyDriverChoice();
+  }
+
+  public getSelectedDriverKind(): DriverKind {
+    return this.selectedDriverKind;
+  }
+
+  public getDriverStatus(): IDriverStatus {
+    const events = this.safeguardedPolicy?.getEvents() ?? [];
+
+    return {
+      kind: this.activeDescriptor.kind,
+      label: this.activeDescriptor.label,
+      parameterCount: this.activeDescriptor.parameterCount,
+      fallbackCount: events.length,
+      lastFallback: events[events.length - 1] ?? null,
+      fallbackActive: this.safeguardedPolicy?.isFallbackActive() ?? false,
+    };
+  }
+
   public advance(realDeltaSeconds: number): void {
+    if (this.driverChangePending && this.canRequest()) {
+      this.recreateDriverKeepingClock();
+    }
+
     const cappedRealDelta = Math.min(Math.max(realDeltaSeconds, 0), maxRealDeltaSeconds);
     this.accumulatorSeconds += cappedRealDelta * this.timeScale;
 
@@ -194,10 +243,40 @@ export class RideSimulation {
       canRequest: this.canRequest(),
       canAdvanceClock: this.canAdvanceClock(),
       home: { ...this.home },
+      driver: this.getDriverStatus(),
     };
   }
 
+  private applyDriverChoice(): void {
+    if (this.canRequest()) {
+      this.recreateDriverKeepingClock();
+    } else {
+      this.driverChangePending = true;
+    }
+  }
+
+  private recreateDriverKeepingClock(): void {
+    const clockSeconds = this.driver.getTimeSeconds();
+    this.driver = this.createDriver();
+    this.fastForwardTo(clockSeconds);
+    this.resetTrail();
+  }
+
   private createDriver(): RideDriver {
+    this.driverChangePending = false;
+    this.safeguardedPolicy = null;
+    this.activeDescriptor = classicalPolicyDescriptor;
+    const neural = this.selectedDriverKind === 'neural' ? this.neuralDescriptor : null;
+
+    if (neural) {
+      this.activeDescriptor = neural;
+      this.safeguardedPolicy = createSafeguardedPolicy(neural.policy, classicalPolicyDescriptor.policy, {
+        locateStreetName: (point) => this.world.nearestEdge([point.x, point.y]).edge.name || unnamedStreetLabel,
+        onFallback: (event) =>
+          console.warn(`Safety fallback: classical controller took over on ${event.streetName} (${event.reason})`),
+      });
+    }
+
     return new RideDriver({
       graph: this.graph,
       ownerHome: this.home,
@@ -205,6 +284,7 @@ export class RideSimulation {
       windowClosesAtSeconds: this.options.windowClosesAtSeconds,
       boardingWaitSeconds: this.options.boardingWaitSeconds,
       returnBufferSeconds: this.options.returnBufferSeconds,
+      controlPolicy: this.safeguardedPolicy?.policy ?? classicalPolicyDescriptor.policy,
     });
   }
 

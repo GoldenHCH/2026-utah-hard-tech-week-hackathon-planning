@@ -1,3 +1,4 @@
+import type { IDriverStatus } from '../autonomy/learned/types';
 import type { WorldData } from '../simulation/types';
 import { formatClock } from '../ui/ride-panel-model';
 import type { TelemetryView } from '../ui/ride-panel-model';
@@ -27,6 +28,7 @@ function formatSignedDegrees(degrees: number): string {
 export class Hud {
   readonly sceneRoot = requireElement<HTMLDivElement>('#scene-root');
   readonly ridePanelRoot = requireElement<HTMLElement>('#ride-panel');
+  readonly driverControlRoot = requireElement<HTMLElement>('#driver-control');
   private readonly statusOverlay = requireElement<HTMLDivElement>('#status-overlay');
   private readonly viewValue = requireElement<HTMLElement>('#hud-view');
   private readonly fpsValue = requireElement<HTMLElement>('#hud-fps');
@@ -36,6 +38,7 @@ export class Hud {
   private readonly steeringValue = requireElement<HTMLElement>('#hud-steering');
   private readonly crossTrackNowValue = requireElement<HTMLElement>('#hud-cross-track-now');
   private readonly crossTrackStatsValue = requireElement<HTMLElement>('#hud-cross-track-stats');
+  private readonly driverValue = requireElement<HTMLElement>('#hud-driver');
   private readonly routeLengthValue = requireElement<HTMLElement>('#hud-route-length');
   private readonly worldCountsLine = requireElement<HTMLElement>('#hud-world-counts');
   private readonly graphToggleButton = requireElement<HTMLButtonElement>('#graph-toggle');
@@ -93,6 +96,11 @@ export class Hud {
       `${telemetry.crossTrackMeanMeters.toFixed(2)} / ${telemetry.crossTrackMaxMeters.toFixed(2)} m`,
     );
     this.setText(this.routeLengthValue, `${(telemetry.routeLengthMeters / METERS_PER_KILOMETER).toFixed(2)} km`);
+  }
+
+  setDriverStatus(status: IDriverStatus): void {
+    const detail = status.kind === 'neural' ? `${status.parameterCount.toLocaleString()} params` : 'pure pursuit';
+    this.setText(this.driverValue, `${status.label} · ${detail}`);
   }
 
   setCameraMode(mode: CameraMode): void {
