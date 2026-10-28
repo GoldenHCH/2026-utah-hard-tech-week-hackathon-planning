@@ -877,6 +877,24 @@ function main(): void {
     );
   });
 
+  safely('Short wider segment between narrow ones stays off its dividers', () => {
+    const segmentEdges: IRoadEdge[] = [
+      { ...makeEdge('W-1', 'w0', 'w1', [{ x: 0, y: 0 }, { x: 200, y: 0 }], true), lanes: 2, width: 7 },
+      { ...makeEdge('W-2', 'w1', 'w2', [{ x: 200, y: 0 }, { x: 240, y: 0 }], true), lanes: 3, width: 10.5 },
+      { ...makeEdge('W-3', 'w2', 'w3', [{ x: 240, y: 0 }, { x: 440, y: 0 }], true), lanes: 2, width: 7 },
+    ];
+    const segmentGraph = graphFromEdges(segmentEdges);
+    const lanePath = buildLanePath(segmentGraph, ['W-1', 'W-2', 'W-3'], { startDistanceMeters: 20, endDistanceMeters: 180 });
+    const result = drivePath(lanePath.path, checkDt);
+    const audit = auditLaneDiscipline(segmentGraph, lanePath.lanePlans, result.positions);
+    record(
+      'Short wider segment between narrow ones stays off its dividers',
+      audit.worstDividerMetersOnEdge <= 3 && audit.offCenterMeters === 0 && result.maxCrossTrackMeters < 0.5,
+      `${lanePath.strategy} | divider < 0.3 m: ${audit.dividerMetersTotal.toFixed(1)} m, worst edge ${audit.worstDividerMetersOnEdge.toFixed(1)} m | ` +
+        `worst ${audit.maxCenterDeviationMeters.toFixed(2)} m from a lane center | CTE max ${result.maxCrossTrackMeters.toFixed(3)} m`,
+    );
+  });
+
   const nameWidth = Math.max(...rows.map((row) => row.name.length), 5);
   console.log(`\n${'Check'.padEnd(nameWidth)}  Result  Details`);
   console.log(`${'-'.repeat(nameWidth)}  ------  ${'-'.repeat(60)}`);

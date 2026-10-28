@@ -1,5 +1,5 @@
 import { pointAlongPolyline, polylineLength, projectOntoPolyline } from '../src/autonomy/geometry';
-import { laneChangeWindows, laneDividerOffsets, travelLaneOffsets } from '../src/autonomy/lanes';
+import { laneBlendWindows, laneChangeWindows, laneDividerOffsets, travelLaneOffsets } from '../src/autonomy/lanes';
 import { defaultPathBuildOptions } from '../src/autonomy/path';
 import { buildSpeedProfile } from '../src/autonomy/speed';
 import type { IDrivablePath, IEdgeLanePlan, ILanePath, IPathPoint, IPoint, IRoadEdge, IRoadGraph } from '../src/autonomy/types';
@@ -157,10 +157,10 @@ export function auditLaneDiscipline(graph: IRoadGraph, plans: IEdgeLanePlan[], p
     const startZone = junctionZoneMeters(plan, plans[planIndex - 1], arrivalTurn === 'left' || arrivalTurn === 'right');
     const endZone = junctionZoneMeters(plan, plans[planIndex + 1], plan.turn === 'left' || plan.turn === 'right');
     const isInJunction = distance < plan.fromDistanceMeters + startZone || distance > plan.toDistanceMeters - endZone;
-    const isChangingLanes = laneChangeWindows(plan).some(
-      (window) =>
-        distance > window.fromDistanceMeters - windowMarginMeters && distance < window.toDistanceMeters + windowMarginMeters,
-    );
+    const isInside = (window: { fromDistanceMeters: number; toDistanceMeters: number }): boolean =>
+      distance > window.fromDistanceMeters - windowMarginMeters && distance < window.toDistanceMeters + windowMarginMeters;
+    const isBlending = laneBlendWindows(plan).some(isInside);
+    const isChangingLanes = laneChangeWindows(plan).some(isInside);
     const isTurnApproach =
       distance > plan.toDistanceMeters - endZone - turnApproachMeters && distance <= plan.toDistanceMeters - endZone;
 
@@ -170,17 +170,20 @@ export function auditLaneDiscipline(graph: IRoadGraph, plans: IEdgeLanePlan[], p
       turnSamplesByPlan[planIndex]?.push({ lateralMeters: lateral });
     }
 
-    if (isInJunction || isChangingLanes) {
+    if (isInJunction || (isChangingLanes && !isBlending)) {
       return;
     }
 
-    const centerDeviation = Math.min(...travelLaneOffsets(edge).map((offset) => Math.abs(lateral - offset)));
     const nearDivider = laneDividerOffsets(edge).some((divider) => Math.abs(lateral - divider) < dividerProximityMeters);
-    audit.evaluatedMeters += stepMeters;
-    audit.maxCenterDeviationMeters = Math.max(audit.maxCenterDeviationMeters, centerDeviation);
 
-    if (centerDeviation > laneCenterToleranceMeters) {
-      audit.offCenterMeters += stepMeters;
+    if (!isBlending) {
+      const centerDeviation = Math.min(...travelLaneOffsets(edge).map((offset) => Math.abs(lateral - offset)));
+      audit.evaluatedMeters += stepMeters;
+      audit.maxCenterDeviationMeters = Math.max(audit.maxCenterDeviationMeters, centerDeviation);
+
+      if (centerDeviation > laneCenterToleranceMeters) {
+        audit.offCenterMeters += stepMeters;
+      }
     }
 
     if (nearDivider) {
