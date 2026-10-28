@@ -48,3 +48,4 @@ __pycache__/
 # Personal machine logs and downloaded traces
 /data/raw/
 /data/traces/
+/data/training/
