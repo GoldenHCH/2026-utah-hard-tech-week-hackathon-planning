@@ -293,8 +293,13 @@ function driveLeg(
   }
 
   stats.abortedLegCount++;
+  const targetPose = poseAtLocation(spec.graph, to);
 
-  return { vehicle, location: from, completed };
+  return {
+    vehicle: { x: targetPose.x, y: targetPose.y, heading: targetPose.heading, speed: 0, steeringAngle: 0 },
+    location: to,
+    completed,
+  };
 }
 
 function driveRide(
@@ -323,11 +328,6 @@ function driveRide(
     }
 
     const outcome = driveLeg(spec, legIndex, vehicle, location, destination, driverPolicy, random, stride, samples, stats);
-
-    if (!outcome.completed) {
-      return;
-    }
-
     vehicle = outcome.vehicle;
     location = outcome.location;
   }
