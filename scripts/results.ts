@@ -159,7 +159,9 @@ function measurePlanningMilliseconds(map: ISlcMap, route: IDrivingRoute): number
 
   const measured = samples.slice(1).sort((first, second) => first - second);
 
-  return measured[Math.floor(measured.length / 2)] ?? 0;
+  const upperMiddle = Math.floor(measured.length / 2);
+
+  return ((measured[upperMiddle - 1] ?? 0) + (measured[upperMiddle] ?? 0)) / 2;
 }
 
 function describePassengerLeg(map: ISlcMap, route: IDrivingRoute): Pick<IRideResult, 'streets' | 'turns' | 'oneWayShare'> {
@@ -235,11 +237,22 @@ function laneCenterShare(audit: ILaneAudit): number {
   return audit.evaluatedMeters > 0 ? (100 * (audit.evaluatedMeters - audit.offCenterMeters)) / audit.evaluatedMeters : 0;
 }
 
-function formatLaneCell(audit: ILaneAudit): string {
-  const turnsCorrect = audit.rightTurns.correct + audit.leftTurns.correct;
-  const turnsTotal = audit.rightTurns.total + audit.leftTurns.total;
+const plannedOnlyMissPattern = /planned at/;
 
-  return `${laneCenterShare(audit).toFixed(1)} (turn lanes ${turnsCorrect}/${turnsTotal})`;
+function allTurnMisses(audit: ILaneAudit): string[] {
+  return [...audit.rightTurns.misses, ...audit.leftTurns.misses];
+}
+
+function formatLaneCell(audit: ILaneAudit): string {
+  const total = audit.rightTurns.total + audit.leftTurns.total;
+  const correct = audit.rightTurns.correct + audit.leftTurns.correct;
+  const unsampled = audit.unsampledTurns.length;
+  const unsampledMisses = allTurnMisses(audit).filter((miss) => plannedOnlyMissPattern.test(miss)).length;
+  const observedTotal = total - unsampled;
+  const observedCorrect = correct - (unsampled - unsampledMisses);
+  const unsampledNote = unsampled > 0 ? `, +${unsampled} unsampled` : '';
+
+  return `${laneCenterShare(audit).toFixed(1)} (turn lanes ${observedCorrect}/${observedTotal} driven${unsampledNote})`;
 }
 
 function formatRow(result: IRideResult, driver: IDriverResult): string {
@@ -309,10 +322,9 @@ function buildFailures(results: IRideResult[]): string[] {
   const failures: string[] = [];
 
   for (const result of results) {
-    const missLists = result.drivers.map((driver) => [...driver.audit.rightTurns.misses, ...driver.audit.leftTurns.misses]);
-    const sharedMisses = missLists[0]?.filter((miss) => missLists.every((misses) => misses.includes(miss))) ?? [];
+    const missLists = result.drivers.map((driver) => allTurnMisses(driver.audit));
 
-    for (const driver of result.drivers) {
+    result.drivers.forEach((driver, driverIndex) => {
       const { metrics } = driver.ride;
 
       if (!metrics.completed) {
@@ -322,9 +334,13 @@ function buildFailures(results: IRideResult[]): string[] {
       if (metrics.fallbackCount > 0) {
         failures.push(`- ${result.route.name}, ${driver.driverLabel}: ${metrics.fallbackCount} safety fallback(s), first on ${metrics.firstFallback}; the classical controller finished that leg.`);
       }
-    }
 
-    sharedMisses.forEach((miss) => failures.push(`- ${result.route.name}, both drivers: turn not from the expected lane (${miss}); the planned path itself leaves that lane.`));
+      for (const miss of missLists[driverIndex] ?? []) {
+        const isShared = missLists.every((misses) => misses.includes(miss));
+        const basis = plannedOnlyMissPattern.test(miss) ? 'judged from the plan, not driven' : 'driven';
+        failures.push(`- ${result.route.name}, ${driver.driverLabel}: turn not from the expected lane (${miss}; ${basis}${isShared ? '; same for both drivers' : ''}).`);
+      }
+    });
   }
 
   return failures.length > 0 ? failures : ['- None in this run: every ride finished, no safety fallback fired, every turn started from the expected lane.'];
@@ -377,7 +393,7 @@ function main(): void {
     `- Setup: real downtown Salt Lake City graph, full rides home -> pickup -> drop-off -> home through \`RideDriver\`, owner window ${formatClock(windowOpensAtSeconds)}-${formatClock(windowClosesAtSeconds)}, ride requested at 13:30, ${tickSeconds} s ticks, 20 min limit. The neural driver runs behind the safety monitor (fallback to the classical controller).`,
     '- Length: planned driving distance of all three legs (home -> pickup -> drop-off -> home) / of the passenger leg alone. A* (ms): `planTrip` for the three legs, median of 20 runs on this machine.',
     '- Mean / max xte: absolute cross-track error to the planned lane path, sampled every tick while driving.',
-    `- Lane-center: share of in-lane distance within ${laneCenterToleranceMeters} m of a rendered lane center (\`auditLaneDiscipline\`; junctions and lane changes excluded); turn lanes: right turns started from the rightmost lane, left turns from the leftmost.`,
+    `- Lane-center: share of in-lane distance within ${laneCenterToleranceMeters} m of a rendered lane center (\`auditLaneDiscipline\`; junctions and lane changes excluded); turn lanes: right turns started from the rightmost lane, left turns from the leftmost, counted only where the car was sampled in the approach ("driven"); turns with no driven samples are judged from the planned lane keyframes and shown as "+K unsampled", not counted in N/M.`,
     '- Return margin: minutes between actual arrival home and the latest safe return (window close minus a 5 min buffer, 16:55). Negative on the declined row: predicted, since the car never leaves.',
     '- Only the demo ride is known to be in the training data; the other rides were not excluded from it (held-out rides: `docs/ai-driver-results.md`).',
     '',
