@@ -1,8 +1,11 @@
 import { clamp, pointAlongPolyline, polylineLength, projectOntoPolyline, slicePolyline, wrapAngle } from './geometry';
+import { curbsideLaneOffset, laneChangeWindows, laneOffsetAt, planEdgeLanes } from './lanes';
 import { indexGraph } from './planner';
 import { defaultVehicleParameters } from './types';
 import type {
   IDrivablePath,
+  IEdgeLanePlan,
+  ILanePath,
   IPathBuildOptions,
   IPathPoint,
   IPoint,
@@ -11,6 +14,7 @@ import type {
   IRoadGraph,
   IRoadLocation,
   ITripFound,
+  LaneStrategy,
 } from './types';
 
 interface IOffsetSegment {
@@ -20,8 +24,22 @@ interface IOffsetSegment {
   endY: number;
   directionX: number;
   directionY: number;
-  offsetMeters: number;
+  startOffsetMeters: number;
+  endOffsetMeters: number;
+  edgeIndex: number;
+  endsAtCut: boolean;
   speedLimitMps: number;
+}
+
+interface ILaneStrategyAttempt {
+  strategy: LaneStrategy;
+  extraWindowTurnRadians: number;
+}
+
+interface ISegmentJoin {
+  vertices: IDenseVertex[];
+  swallowsOutgoing: boolean;
+  reversesIncoming: boolean;
 }
 
 interface ICornerPlan {
@@ -37,6 +55,7 @@ interface IDenseVertex {
   x: number;
   y: number;
   speedLimitMps: number;
+  isLaneChange?: boolean;
 }
 
 export const defaultPathBuildOptions: IPathBuildOptions = {
@@ -57,18 +76,91 @@ const collinearTurnRadians = (2 * Math.PI) / 180;
 const backtrackTurnRadians = (150 * Math.PI) / 180;
 const backtrackMaxLengthMeters = 3;
 const miterLimitLaneOffsets = 2;
+const laneChangeSampleMeters = 1;
+const junctionFilletRoomMeters = 5;
+const bentVertexRadians = (2 * Math.PI) / 180;
+const swallowToleranceMeters = 0.01;
+const laneChangeJoinSine = Math.sin((4 * Math.PI) / 180);
+const preferredLaneStrategies: ILaneStrategyAttempt[] = [
+  { strategy: 'turn-lanes', extraWindowTurnRadians: (10 * Math.PI) / 180 },
+  { strategy: 'centerline-u-turns', extraWindowTurnRadians: (10 * Math.PI) / 180 },
+  { strategy: 'curbside', extraWindowTurnRadians: (25 * Math.PI) / 180 },
+  { strategy: 'inner-lanes', extraWindowTurnRadians: (25 * Math.PI) / 180 },
+];
+const soundSampleGapSpacings = 2.5;
+const soundLengthShare = 0.9;
+const soundHeadingWindowSamples = 3;
+const soundMaxWindowTurnRadians = (100 * Math.PI) / 180;
 
 export function buildDrivablePath(
   graph: IRoadGraph,
   edgeIds: string[],
   overrides: Partial<IPathBuildOptions> = {},
 ): IDrivablePath {
+  return buildLanePath(graph, edgeIds, overrides).path;
+}
+
+export function buildTripPath(
+  graph: IRoadGraph,
+  trip: ITripFound,
+  overrides: Partial<IPathBuildOptions> = {},
+): IDrivablePath {
+  return buildTripLanePath(graph, trip, overrides).path;
+}
+
+export function buildTripLanePath(
+  graph: IRoadGraph,
+  trip: ITripFound,
+  overrides: Partial<IPathBuildOptions> = {},
+  forcedStrategy?: LaneStrategy,
+): ILanePath {
+  return buildLanePath(
+    graph,
+    trip.edgeIds,
+    {
+      ...overrides,
+      startDistanceMeters: trip.startDistanceMeters,
+      endDistanceMeters: trip.endDistanceMeters,
+    },
+    forcedStrategy,
+  );
+}
+
+export function buildLanePath(
+  graph: IRoadGraph,
+  edgeIds: string[],
+  overrides: Partial<IPathBuildOptions> = {},
+  forcedStrategy?: LaneStrategy,
+): ILanePath {
   const options: IPathBuildOptions = { ...defaultPathBuildOptions, ...overrides };
   const index = indexGraph(graph);
   const edges = edgeIds
     .map((edgeId) => index.edgesById.get(edgeId))
     .filter((edge): edge is IRoadEdge => edge !== undefined);
-  const segments = collectOffsetSegments(edges, options);
+
+  if (forcedStrategy) {
+    const lanePlans = planEdgeLanes(edges, options, forcedStrategy);
+
+    return { path: buildPathFromLanes(edges, lanePlans, options), lanePlans, strategy: forcedStrategy };
+  }
+
+  const legacyPlans = planEdgeLanes(edges, options, 'legacy');
+  const legacy: ILanePath = { path: buildPathFromLanes(edges, legacyPlans, options), lanePlans: legacyPlans, strategy: 'legacy' };
+
+  for (const { strategy, extraWindowTurnRadians } of preferredLaneStrategies) {
+    const lanePlans = planEdgeLanes(edges, options, strategy);
+    const attempt: ILanePath = { path: buildPathFromLanes(edges, lanePlans, options), lanePlans, strategy };
+
+    if (isSoundPath(attempt.path, legacy.path, options, extraWindowTurnRadians)) {
+      return attempt;
+    }
+  }
+
+  return legacy;
+}
+
+function buildPathFromLanes(edges: IRoadEdge[], lanePlans: IEdgeLanePlan[], options: IPathBuildOptions): IDrivablePath {
+  const segments = collectOffsetSegments(edges, lanePlans);
   const firstSegment = segments[0];
 
   if (!firstSegment) {
@@ -81,16 +173,42 @@ export function buildDrivablePath(
   return resamplePath(dense, options, Math.atan2(firstSegment.directionY, firstSegment.directionX));
 }
 
-export function buildTripPath(
-  graph: IRoadGraph,
-  trip: ITripFound,
-  overrides: Partial<IPathBuildOptions> = {},
-): IDrivablePath {
-  return buildDrivablePath(graph, trip.edgeIds, {
-    ...overrides,
-    startDistanceMeters: trip.startDistanceMeters,
-    endDistanceMeters: trip.endDistanceMeters,
+function isSoundPath(
+  path: IDrivablePath,
+  reference: IDrivablePath,
+  options: IPathBuildOptions,
+  extraWindowTurnRadians: number,
+): boolean {
+  const allowedWindowTurn = Math.max(soundMaxWindowTurnRadians, sharpestWindowTurn(reference) + extraWindowTurnRadians);
+  const hasGap = path.points.some((point, pointIndex) => {
+    const previous = path.points[pointIndex - 1];
+
+    return (
+      previous !== undefined &&
+      Math.hypot(point.x - previous.x, point.y - previous.y) > soundSampleGapSpacings * options.sampleSpacingMeters
+    );
   });
+
+  return (
+    !hasGap &&
+    path.totalLengthMeters >= soundLengthShare * reference.totalLengthMeters - options.cornerRadiusMeters &&
+    sharpestWindowTurn(path) <= allowedWindowTurn
+  );
+}
+
+function sharpestWindowTurn(path: IDrivablePath): number {
+  let sharpest = 0;
+
+  for (let i = soundHeadingWindowSamples; i < path.points.length; i++) {
+    const point = path.points[i];
+    const windowStart = path.points[i - soundHeadingWindowSamples];
+
+    if (point && windowStart) {
+      sharpest = Math.max(sharpest, Math.abs(wrapAngle(point.heading - windowStart.heading)));
+    }
+  }
+
+  return sharpest;
 }
 
 export function poseAtLocation(
@@ -110,7 +228,7 @@ export function poseAtLocation(
   const ahead = pointAlongPolyline(edge.points, Math.min(edgeLength, distance + 0.5));
   const behind = pointAlongPolyline(edge.points, Math.max(0, distance - 0.5));
   const heading = Math.atan2(ahead.y - behind.y, ahead.x - behind.x);
-  const offsetMeters = edge.isOneWay ? 0 : laneOffsetMeters;
+  const offsetMeters = curbsideLaneOffset(edge, laneOffsetMeters);
 
   return {
     x: center.x + Math.sin(heading) * offsetMeters,
@@ -125,19 +243,31 @@ export function locateOnEdge(graph: IRoadGraph, edgeId: string, position: IPoint
   return { edgeId, distanceAlongEdgeMeters: edge ? projectOntoPolyline(edge.points, position) : 0 };
 }
 
-function collectOffsetSegments(edges: IRoadEdge[], options: IPathBuildOptions): IOffsetSegment[] {
+function collectOffsetSegments(edges: IRoadEdge[], lanePlans: IEdgeLanePlan[]): IOffsetSegment[] {
   const segments: IOffsetSegment[] = [];
 
   edges.forEach((edge, edgeIndex) => {
+    const lanePlan = lanePlans[edgeIndex];
+
+    if (!lanePlan) {
+      return;
+    }
+
     const isFirstEdge = edgeIndex === 0;
     const isLastEdge = edgeIndex === edges.length - 1;
-    const edgeLength = polylineLength(edge.points);
-    const fromDistance = isFirstEdge ? clamp(options.startDistanceMeters, 0, edgeLength) : 0;
-    const toDistance = isLastEdge ? clamp(options.endDistanceMeters, fromDistance, edgeLength) : edgeLength;
     const points = cleanCenterline(
-      isFirstEdge || isLastEdge ? slicePolyline(edge.points, fromDistance, toDistance) : edge.points,
+      isFirstEdge || isLastEdge ? slicePolyline(edge.points, lanePlan.fromDistanceMeters, lanePlan.toDistanceMeters) : edge.points,
     );
-    const offsetMeters = edge.isOneWay ? 0 : options.laneOffsetMeters;
+    const cleanedLength = polylineLength(points);
+    const edgeMetersPerCleanedMeter =
+      cleanedLength > 1e-9 ? (lanePlan.toDistanceMeters - lanePlan.fromDistanceMeters) / cleanedLength : 0;
+    const protectedDistances = [
+      ...(junctionBends(edges[edgeIndex - 1], edge) ? [lanePlan.fromDistanceMeters] : []),
+      ...bentVertexDistances(points, lanePlan.fromDistanceMeters, edgeMetersPerCleanedMeter),
+      ...(junctionBends(edge, edges[edgeIndex + 1]) ? [lanePlan.toDistanceMeters] : []),
+    ];
+    const cutDistances = laneCutDistances(lanePlan, protectedDistances);
+    let cleanedTravelled = 0;
 
     for (let i = 1; i < points.length; i++) {
       const start = points[i - 1];
@@ -148,29 +278,110 @@ function collectOffsetSegments(edges: IRoadEdge[], options: IPathBuildOptions): 
       }
 
       const segmentLength = Math.hypot(end.x - start.x, end.y - start.y);
+      const segmentFromDistance = lanePlan.fromDistanceMeters + cleanedTravelled * edgeMetersPerCleanedMeter;
+      cleanedTravelled += segmentLength;
+      const segmentToDistance = lanePlan.fromDistanceMeters + cleanedTravelled * edgeMetersPerCleanedMeter;
 
       if (segmentLength < minimumSegmentMeters) {
         continue;
       }
 
-      const directionX = (end.x - start.x) / segmentLength;
-      const directionY = (end.y - start.y) / segmentLength;
-      const rightX = directionY;
-      const rightY = -directionX;
-      segments.push({
-        startX: start.x + rightX * offsetMeters,
-        startY: start.y + rightY * offsetMeters,
-        endX: end.x + rightX * offsetMeters,
-        endY: end.y + rightY * offsetMeters,
-        directionX,
-        directionY,
-        offsetMeters,
-        speedLimitMps: edge.speedLimitMps,
-      });
+      const rightX = (end.y - start.y) / segmentLength;
+      const rightY = -(end.x - start.x) / segmentLength;
+      const pieceDistances = [
+        segmentFromDistance,
+        ...cutDistances.filter((distance) => distance > segmentFromDistance + minimumSegmentMeters && distance < segmentToDistance - minimumSegmentMeters),
+        segmentToDistance,
+      ];
+
+      for (let piece = 1; piece < pieceDistances.length; piece++) {
+        const pieceFrom = pieceDistances[piece - 1] ?? segmentFromDistance;
+        const pieceTo = pieceDistances[piece] ?? segmentToDistance;
+        const span = segmentToDistance - segmentFromDistance;
+        const fromFraction = span > 1e-9 ? (pieceFrom - segmentFromDistance) / span : 0;
+        const toFraction = span > 1e-9 ? (pieceTo - segmentFromDistance) / span : 1;
+        const startOffsetMeters = laneOffsetAt(lanePlan, pieceFrom);
+        const endOffsetMeters = laneOffsetAt(lanePlan, pieceTo);
+        const startX = start.x + (end.x - start.x) * fromFraction + rightX * startOffsetMeters;
+        const startY = start.y + (end.y - start.y) * fromFraction + rightY * startOffsetMeters;
+        const endX = start.x + (end.x - start.x) * toFraction + rightX * endOffsetMeters;
+        const endY = start.y + (end.y - start.y) * toFraction + rightY * endOffsetMeters;
+        const pieceLength = Math.hypot(endX - startX, endY - startY);
+
+        if (pieceLength < minimumSegmentMeters) {
+          continue;
+        }
+
+        segments.push({
+          startX,
+          startY,
+          endX,
+          endY,
+          directionX: (endX - startX) / pieceLength,
+          directionY: (endY - startY) / pieceLength,
+          startOffsetMeters,
+          endOffsetMeters,
+          edgeIndex,
+          endsAtCut: piece < pieceDistances.length - 1,
+          speedLimitMps: edge.speedLimitMps,
+        });
+      }
     }
   });
 
   return segments;
+}
+
+function bentVertexDistances(points: IPoint[], fromDistance: number, edgeMetersPerCleanedMeter: number): number[] {
+  const distances: number[] = [];
+  let travelled = 0;
+
+  for (let i = 1; i < points.length - 1; i++) {
+    const before = points[i - 1];
+    const vertex = points[i];
+    const after = points[i + 1];
+
+    if (!before || !vertex || !after) {
+      continue;
+    }
+
+    travelled += Math.hypot(vertex.x - before.x, vertex.y - before.y);
+
+    if (Math.abs(turnAngleBetween(before, vertex, after)) > bentVertexRadians) {
+      distances.push(fromDistance + travelled * edgeMetersPerCleanedMeter);
+    }
+  }
+
+  return distances;
+}
+
+function junctionBends(incoming: IRoadEdge | undefined, outgoing: IRoadEdge | undefined): boolean {
+  const before = incoming?.points[incoming.points.length - 2];
+  const node = incoming?.points[incoming.points.length - 1];
+  const after = outgoing?.points[1];
+
+  return before !== undefined && node !== undefined && after !== undefined && Math.abs(turnAngleBetween(before, node, after)) > bentVertexRadians;
+}
+
+function laneCutDistances(lanePlan: IEdgeLanePlan, protectedDistances: number[]): number[] {
+  const cuts: number[] = lanePlan.keyframes.map((keyframe) => keyframe.distanceAlongEdgeMeters);
+
+  for (const window of laneChangeWindows(lanePlan)) {
+    const span = window.toDistanceMeters - window.fromDistanceMeters;
+    const stepCount = Math.ceil(span / laneChangeSampleMeters);
+
+    for (let step = 1; step < stepCount; step++) {
+      cuts.push(window.fromDistanceMeters + (span * step) / stepCount);
+    }
+  }
+
+  return cuts
+    .filter(
+      (cut) =>
+        lanePlan.keyframes.some((keyframe) => keyframe.distanceAlongEdgeMeters === cut) ||
+        protectedDistances.every((distance) => Math.abs(cut - distance) >= junctionFilletRoomMeters),
+    )
+    .sort((first, second) => first - second);
 }
 
 function turnAngleBetween(first: IPoint, corner: IPoint, next: IPoint): number {
@@ -226,55 +437,97 @@ function joinSegments(segments: IOffsetSegment[]): IDenseVertex[] {
   }
 
   const vertices: IDenseVertex[] = [{ x: first.startX, y: first.startY, speedLimitMps: first.speedLimitMps }];
+  const joinedChain: IOffsetSegment[] = [first];
+  const verticesPerJoin: number[] = [0];
+  let outgoingIndex = 1;
 
-  for (let i = 0; i < segments.length - 1; i++) {
-    const incoming = segments[i];
-    const outgoing = segments[i + 1];
+  while (outgoingIndex < segments.length) {
+    const incoming = joinedChain[joinedChain.length - 1];
+    const outgoing = segments[outgoingIndex];
+    const lastVertex = vertices[vertices.length - 1];
 
-    if (!incoming || !outgoing) {
+    if (!incoming || !outgoing || !lastVertex) {
+      outgoingIndex++;
       continue;
     }
 
-    const turnSine = incoming.directionX * outgoing.directionY - incoming.directionY * outgoing.directionX;
-    const turnCosine = incoming.directionX * outgoing.directionX + incoming.directionY * outgoing.directionY;
-    const sameLane = Math.abs(incoming.offsetMeters - outgoing.offsetMeters) < 1e-6;
+    const join = joinPair(incoming, outgoing, lastVertex);
 
-    if (Math.abs(turnSine) < straightJoinSine) {
-      if (turnCosine > 0 && sameLane) {
-        vertices.push({
-          x: (incoming.endX + outgoing.startX) / 2,
-          y: (incoming.endY + outgoing.startY) / 2,
-          speedLimitMps: outgoing.speedLimitMps,
-        });
-        continue;
-      }
-
-      vertices.push({ x: incoming.endX, y: incoming.endY, speedLimitMps: Math.min(incoming.speedLimitMps, outgoing.speedLimitMps) });
-      vertices.push({ x: outgoing.startX, y: outgoing.startY, speedLimitMps: outgoing.speedLimitMps });
+    if (join.swallowsOutgoing && outgoingIndex < segments.length - 1) {
+      outgoingIndex++;
       continue;
     }
 
-    const alongIncoming =
-      ((outgoing.startX - incoming.startX) * outgoing.directionY - (outgoing.startY - incoming.startY) * outgoing.directionX) /
-      turnSine;
-    const miterX = incoming.startX + incoming.directionX * alongIncoming;
-    const miterY = incoming.startY + incoming.directionY * alongIncoming;
-    const joinMidX = (incoming.endX + outgoing.startX) / 2;
-    const joinMidY = (incoming.endY + outgoing.startY) / 2;
-    const miterLimit = miterLimitLaneOffsets * Math.max(incoming.offsetMeters, outgoing.offsetMeters) + 0.01;
-
-    if (Math.hypot(miterX - joinMidX, miterY - joinMidY) > miterLimit) {
-      vertices.push({ x: incoming.endX, y: incoming.endY, speedLimitMps: Math.min(incoming.speedLimitMps, outgoing.speedLimitMps) });
-      vertices.push({ x: outgoing.startX, y: outgoing.startY, speedLimitMps: outgoing.speedLimitMps });
+    if (join.reversesIncoming && joinedChain.length > 1) {
+      const removedCount = verticesPerJoin.pop() ?? 0;
+      joinedChain.pop();
+      vertices.splice(vertices.length - removedCount, removedCount);
       continue;
     }
 
-    vertices.push({ x: miterX, y: miterY, speedLimitMps: outgoing.speedLimitMps });
+    vertices.push(...join.vertices);
+    joinedChain.push(outgoing);
+    verticesPerJoin.push(join.vertices.length);
+    outgoingIndex++;
   }
 
   vertices.push({ x: last.endX, y: last.endY, speedLimitMps: last.speedLimitMps });
 
   return vertices;
+}
+
+function joinPair(incoming: IOffsetSegment, outgoing: IOffsetSegment, lastVertex: IPoint): ISegmentJoin {
+  const turnSine = incoming.directionX * outgoing.directionY - incoming.directionY * outgoing.directionX;
+  const turnCosine = incoming.directionX * outgoing.directionX + incoming.directionY * outgoing.directionY;
+  const sameLane = Math.abs(incoming.endOffsetMeters - outgoing.startOffsetMeters) < 1e-6;
+  const isLaneChange =
+    incoming.endsAtCut &&
+    incoming.edgeIndex === outgoing.edgeIndex &&
+    Math.abs(turnSine) < laneChangeJoinSine &&
+    turnCosine > 0 &&
+    (incoming.startOffsetMeters !== incoming.endOffsetMeters || outgoing.startOffsetMeters !== outgoing.endOffsetMeters);
+  const midpoint = {
+    x: (incoming.endX + outgoing.startX) / 2,
+    y: (incoming.endY + outgoing.startY) / 2,
+    speedLimitMps: outgoing.speedLimitMps,
+  };
+  const twoPointJoin: ISegmentJoin = {
+    vertices: [
+      { x: incoming.endX, y: incoming.endY, speedLimitMps: Math.min(incoming.speedLimitMps, outgoing.speedLimitMps) },
+      { x: outgoing.startX, y: outgoing.startY, speedLimitMps: outgoing.speedLimitMps },
+    ],
+    swallowsOutgoing: false,
+    reversesIncoming: false,
+  };
+
+  if (isLaneChange) {
+    return { vertices: [{ ...midpoint, isLaneChange }], swallowsOutgoing: false, reversesIncoming: false };
+  }
+
+  if (Math.abs(turnSine) < straightJoinSine) {
+    return turnCosine > 0 && sameLane ? { vertices: [midpoint], swallowsOutgoing: false, reversesIncoming: false } : twoPointJoin;
+  }
+
+  const alongIncoming =
+    ((outgoing.startX - incoming.startX) * outgoing.directionY - (outgoing.startY - incoming.startY) * outgoing.directionX) /
+    turnSine;
+  const miterX = incoming.startX + incoming.directionX * alongIncoming;
+  const miterY = incoming.startY + incoming.directionY * alongIncoming;
+  const outgoingLength = Math.hypot(outgoing.endX - outgoing.startX, outgoing.endY - outgoing.startY);
+  const alongOutgoing = (miterX - outgoing.startX) * outgoing.directionX + (miterY - outgoing.startY) * outgoing.directionY;
+  const pastLastVertex = (miterX - lastVertex.x) * incoming.directionX + (miterY - lastVertex.y) * incoming.directionY;
+  const miterLimit =
+    miterLimitLaneOffsets * Math.max(Math.abs(incoming.endOffsetMeters), Math.abs(outgoing.startOffsetMeters)) + 0.01;
+
+  if (Math.hypot(miterX - midpoint.x, miterY - midpoint.y) > miterLimit) {
+    return twoPointJoin;
+  }
+
+  return {
+    vertices: [{ x: miterX, y: miterY, speedLimitMps: outgoing.speedLimitMps }],
+    swallowsOutgoing: alongOutgoing > outgoingLength + swallowToleranceMeters,
+    reversesIncoming: pastLastVertex < -swallowToleranceMeters,
+  };
 }
 
 function dropNearDuplicates(vertices: IDenseVertex[]): IDenseVertex[] {
@@ -339,7 +592,7 @@ function collapseCollinear(vertices: IDenseVertex[], maxDeviationMeters: number)
       isNearlyStraight &&
       [...collapsedSinceKept, corner].every((removed) => distanceToChord(removed, previous, next) <= maxDeviationMeters);
 
-    if (chordStaysClose) {
+    if (chordStaysClose && !corner.isLaneChange) {
       previous.speedLimitMps = Math.min(previous.speedLimitMps, corner.speedLimitMps);
       collapsedSinceKept.push(corner);
       continue;
@@ -367,7 +620,7 @@ function planCorners(corners: IDenseVertex[], options: IPathBuildOptions): (ICor
     const previous = corners[cornerIndex - 1];
     const next = corners[cornerIndex + 1];
 
-    if (!previous || !next) {
+    if (!previous || !next || corner.isLaneChange) {
       return null;
     }
 

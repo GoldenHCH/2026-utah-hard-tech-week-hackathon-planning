@@ -1,5 +1,6 @@
 import { computeControl } from '../src/autonomy/controller';
-import { buildDrivablePath, defaultPathBuildOptions } from '../src/autonomy/path';
+import { laneChangeWindows, laneDividerOffsets, travelLaneOffsets } from '../src/autonomy/lanes';
+import { buildDrivablePath, buildLanePath, defaultPathBuildOptions } from '../src/autonomy/path';
 import { planRoute, planTrip } from '../src/autonomy/planner';
 import { RideDriver } from '../src/autonomy/ride';
 import type { IRideRequest, RideState } from '../src/autonomy/ride';
@@ -7,6 +8,7 @@ import { buildSpeedProfile, predictTravelTimeSeconds } from '../src/autonomy/spe
 import { defaultVehicleParameters } from '../src/autonomy/types';
 import type { IDrivablePath, IPoint, IRoadEdge, IRoadGraph, IRoadNode, IVehicleState } from '../src/autonomy/types';
 import { stepVehicle } from '../src/autonomy/vehicle';
+import { auditLaneDiscipline, describeLaneAudit, laneAuditPassed } from './lane-audit';
 
 interface ICheckRow {
   name: string;
@@ -29,6 +31,7 @@ interface IRouteDriveResult {
   finalDistanceMeters: number;
   finalSpeedMps: number;
   pathLengthMeters: number;
+  positions: IPoint[];
 }
 
 interface ITurnSummary {
@@ -291,6 +294,7 @@ function drivePath(path: IDrivablePath, dt: number): IRouteDriveResult {
   let crossTrackMax = 0;
   let sampleCount = 0;
   let completionSeconds = Number.NaN;
+  const positions: IPoint[] = [];
 
   while (elapsedSeconds < 1200) {
     const output = computeControl(vehicle, path, profile, tracking);
@@ -300,6 +304,7 @@ function drivePath(path: IDrivablePath, dt: number): IRouteDriveResult {
     crossTrackMax = Math.max(crossTrackMax, crossTrackMeters);
     sampleCount++;
     vehicle = stepVehicle(vehicle, output.command, defaultVehicleParameters, dt);
+    positions.push({ x: vehicle.x, y: vehicle.y });
     elapsedSeconds += dt;
     hasMoved = hasMoved || vehicle.speed > 1;
 
@@ -327,6 +332,7 @@ function drivePath(path: IDrivablePath, dt: number): IRouteDriveResult {
     finalDistanceMeters: Math.hypot(finalPoint.x - vehicle.x, finalPoint.y - vehicle.y),
     finalSpeedMps: vehicle.speed,
     pathLengthMeters: path.totalLengthMeters,
+    positions,
   };
 }
 
@@ -756,6 +762,118 @@ function main(): void {
       route.kind === 'unreachable' && fromRest.kind === 'found',
       `after A->B: ${route.kind === 'unreachable' ? route.reason : `found ${route.edgeIds.join(',')}`}; ` +
         `from rest at B: ${fromRest.kind === 'found' ? fromRest.edgeIds.join(',') : fromRest.reason}`,
+    );
+  });
+
+  safely('Lane centers match the rendered dividers', () => {
+    const mismatches: string[] = [];
+    let laneCount = 0;
+
+    for (let lanes = 1; lanes <= 7; lanes++) {
+      for (const isOneWay of [true, false]) {
+        const width = lanes * 3.5;
+        const edge: IRoadEdge = { ...makeEdge('lane-sample', 'a', 'b', [{ x: 0, y: 0 }, { x: 100, y: 0 }], isOneWay), lanes, width };
+        const boundaries = [-width / 2, ...laneDividerOffsets(edge), width / 2];
+        const centers = travelLaneOffsets(edge);
+        const expectedCount = isOneWay ? lanes : lanes === 1 ? 1 : Math.floor(lanes / 2);
+        laneCount += centers.length;
+
+        centers.forEach((center) => {
+          const between = boundaries.some(
+            (boundary, index) => index > 0 && Math.abs(center - ((boundaries[index - 1] ?? 0) + boundary) / 2) < 1e-9,
+          );
+          const isRightOfCenter = isOneWay || center > 0;
+          const isSharedLaneRightHalf = !isOneWay && lanes === 1 && Math.abs(center - width / 4) < 1e-9;
+
+          if (!(between || isSharedLaneRightHalf) || !isRightOfCenter) {
+            mismatches.push(`${lanes}${isOneWay ? '1w' : '2w'} @ ${center}`);
+          }
+        });
+
+        if (centers.length !== expectedCount) {
+          mismatches.push(`${lanes}${isOneWay ? '1w' : '2w'} has ${centers.length} travel lanes`);
+        }
+      }
+    }
+
+    record(
+      'Lane centers match the rendered dividers',
+      mismatches.length === 0,
+      `${laneCount} travel lanes over 1-7 lane one-way and two-way roads | ${mismatches.length === 0 ? 'all midway between dividers, two-way lanes right of center, one-lane two-way at W/4' : mismatches.join(', ')}`,
+    );
+  });
+
+  safely('Lane-aware zigzag on multi-lane roads', () => {
+    const laneEdges: IRoadEdge[] = [
+      { ...makeEdge('L-east', 'z0', 'z1', [{ x: 0, y: 0 }, { x: 200, y: 0 }], true), lanes: 4, width: 14 },
+      { ...makeEdge('L-south', 'z1', 'z2', [{ x: 200, y: 0 }, { x: 200, y: -200 }], false), lanes: 5, width: 17.5 },
+      { ...makeEdge('L-north', 'z2', 'z1', [{ x: 200, y: -200 }, { x: 200, y: 0 }], false), lanes: 5, width: 17.5 },
+      { ...makeEdge('L-east-2', 'z2', 'z3', [{ x: 200, y: -200 }, { x: 400, y: -200 }], true), lanes: 4, width: 14 },
+      { ...makeEdge('L-east-3', 'z3', 'z4', [{ x: 400, y: -200 }, { x: 600, y: -200 }], false), lanes: 3, width: 10.5 },
+    ];
+    const laneGraph = graphFromEdges(laneEdges);
+    const edgeIds = ['L-east', 'L-south', 'L-east-2', 'L-east-3'];
+    const lanePath = buildLanePath(laneGraph, edgeIds, { startDistanceMeters: 20, endDistanceMeters: 180 });
+    const result = drivePath(lanePath.path, checkDt);
+    const audit = auditLaneDiscipline(laneGraph, lanePath.lanePlans, result.positions);
+    record(
+      'Lane-aware zigzag on multi-lane roads',
+      lanePath.strategy === 'turn-lanes' &&
+        laneAuditPassed(audit) &&
+        audit.rightTurns.total === 1 &&
+        audit.leftTurns.total === 1 &&
+        result.meanCrossTrackMeters < 0.1 &&
+        result.maxCrossTrackMeters < 0.5 &&
+        result.finalDistanceMeters <= 2,
+      `${lanePath.strategy} | ${describeLaneAudit(audit)} | ` +
+        `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | stop ${result.finalDistanceMeters.toFixed(2)} m from end`,
+    );
+  });
+
+  safely('Double left through a 20 m connector keeps the leftmost lane', () => {
+    const connectorEdges: IRoadEdge[] = [
+      { ...makeEdge('D-east', 'd0', 'd1', [{ x: 0, y: 0 }, { x: 200, y: 0 }], true), lanes: 4, width: 14 },
+      { ...makeEdge('D-north', 'd1', 'd2', [{ x: 200, y: 0 }, { x: 200, y: 20 }], true), lanes: 2, width: 7 },
+      { ...makeEdge('D-west', 'd2', 'd3', [{ x: 200, y: 20 }, { x: 0, y: 20 }], true), lanes: 4, width: 14 },
+    ];
+    const lanePath = buildLanePath(graphFromEdges(connectorEdges), ['D-east', 'D-north', 'D-west'], {
+      startDistanceMeters: 20,
+      endDistanceMeters: 180,
+    });
+    const receivingPlan = lanePath.lanePlans[2];
+    const entryOffset = receivingPlan?.keyframes[0]?.offsetMeters ?? Number.NaN;
+    const leftmostOffset = receivingPlan?.laneOffsetsMeters[0] ?? Number.NaN;
+    const result = drivePath(lanePath.path, checkDt);
+    record(
+      'Double left through a 20 m connector keeps the leftmost lane',
+      lanePath.strategy === 'turn-lanes' &&
+        Math.abs(entryOffset - leftmostOffset) < 1e-6 &&
+        result.maxCrossTrackMeters < 1 &&
+        result.finalDistanceMeters <= 2,
+      `${lanePath.strategy} | enters the 4-lane road at ${entryOffset.toFixed(2)} m (leftmost ${leftmostOffset.toFixed(2)} m) | ` +
+        `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | stop ${result.finalDistanceMeters.toFixed(2)} m from end`,
+    );
+  });
+
+  safely('No lane change inside junctions on a 10 m connector', () => {
+    const connectorEdges: IRoadEdge[] = [
+      { ...makeEdge('J-east', 'j0', 'j1', [{ x: 0, y: 0 }, { x: 200, y: 0 }], true), lanes: 4, width: 14 },
+      { ...makeEdge('J-north', 'j1', 'j2', [{ x: 200, y: 0 }, { x: 200, y: 10 }], true), lanes: 4, width: 14 },
+      { ...makeEdge('J-east-2', 'j2', 'j3', [{ x: 200, y: 10 }, { x: 400, y: 10 }], true), lanes: 4, width: 14 },
+    ];
+    const lanePath = buildLanePath(graphFromEdges(connectorEdges), ['J-east', 'J-north', 'J-east-2'], {
+      startDistanceMeters: 20,
+      endDistanceMeters: 180,
+    });
+    const connectorPlan = lanePath.lanePlans[1];
+    const changesOnConnector = connectorPlan ? laneChangeWindows(connectorPlan).length : Number.NaN;
+    const connectorOffset = connectorPlan?.keyframes[0]?.offsetMeters ?? Number.NaN;
+    const result = drivePath(lanePath.path, checkDt);
+    record(
+      'No lane change inside junctions on a 10 m connector',
+      changesOnConnector === 0 && result.maxCrossTrackMeters < 1 && result.finalDistanceMeters <= 2,
+      `${lanePath.strategy} | connector between a left and a right turn: ${changesOnConnector} lane changes, held at ${connectorOffset.toFixed(2)} m | ` +
+        `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | stop ${result.finalDistanceMeters.toFixed(2)} m from end`,
     );
   });
 
