@@ -69,11 +69,11 @@ The simulation and the driver are separate. `src/simulation/` (world data, pure 
 
 ## Results
 
-`npm run eval-policy` drives full rides (home → pickup → drop-off → home) with both drivers on the demo route and six held-out routes and writes [`docs/ai-driver-results.md`](docs/ai-driver-results.md). `npm run results` drives six rides with each driver plus a declined late request and writes [`docs/results.md`](docs/results.md): route, length, A* planning time, cross-track error, lane-centre accuracy, predicted vs actual arrival, return margin, fallbacks and decision.
+`npm run eval-policy` drives full rides (home → pickup → drop-off → home) with both drivers on the demo route and six held-out routes and writes [`docs/ai-driver-results.md`](docs/ai-driver-results.md). `npm run results` drives five rides with each driver plus a declined late request and writes [`docs/results.md`](docs/results.md): route, length, A* planning time, cross-track error, lane-centre accuracy, predicted vs actual arrival, return margin, fallbacks and decision.
 
 In the current AI driver table, all 14 runs (7 routes × 2 drivers) complete with zero safety fallbacks, and predicted and actual ride times agree within a few seconds. The neural driver tracks the path as closely as the expert (mean cross-track 0.018–0.050 m vs 0.015–0.022 m) but steers less smoothly: 14.2–20.7 steering sign changes per km vs 8.9–12.1 for the classical controller.
 
-<!-- RESULTS_SUMMARY -->
+Current `docs/results.md` summary: 4 of 5 rides completed by the neural driver with 0 fallbacks (classical: 5 of 5); late request correctly declined (would return 5 min late). The one fallback is a stall 81 m short of the stop on State Street on the one-way ride; the classical controller finished that leg.
 
 ## Built this week vs before
 
@@ -119,9 +119,7 @@ npx tsx scripts/driver-check.ts
 npm run ride-check
 ```
 
-```bash
-npx tsx scripts/lane-audit.ts
-```
+Both include the lane-discipline checks from `scripts/lane-audit.ts`.
 
 ```bash
 npm run eval-policy
