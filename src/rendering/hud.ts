@@ -1,6 +1,10 @@
-import type { WorldData, WorldNode } from '../simulation/types';
+import type { WorldData } from '../simulation/types';
+import { formatClock } from '../ui/ride-panel-model';
+import type { TelemetryView } from '../ui/ride-panel-model';
 import { CAMERA_MODE_LABELS } from './cameras';
 import type { CameraMode } from './cameras';
+
+const METERS_PER_KILOMETER = 1000;
 
 function requireElement<ElementType extends HTMLElement>(selector: string): ElementType {
   const element = document.querySelector<ElementType>(selector);
@@ -14,22 +18,35 @@ function isCameraMode(value: string | undefined): value is CameraMode {
   return value === 'orbit' || value === 'chase' || value === 'topdown';
 }
 
+function formatSignedDegrees(degrees: number): string {
+  const rounded = Number(degrees.toFixed(1));
+  const sign = rounded > 0 ? '+' : rounded < 0 ? '−' : '';
+  return `${sign}${Math.abs(rounded).toFixed(1)}°`;
+}
+
 export class Hud {
   readonly sceneRoot = requireElement<HTMLDivElement>('#scene-root');
+  readonly ridePanelRoot = requireElement<HTMLElement>('#ride-panel');
   private readonly statusOverlay = requireElement<HTMLDivElement>('#status-overlay');
   private readonly viewValue = requireElement<HTMLElement>('#hud-view');
   private readonly fpsValue = requireElement<HTMLElement>('#hud-fps');
-  private readonly nodeCountValue = requireElement<HTMLElement>('#hud-nodes');
-  private readonly edgeCountValue = requireElement<HTMLElement>('#hud-edges');
-  private readonly buildingCountValue = requireElement<HTMLElement>('#hud-buildings');
-  private readonly pickReadout = requireElement<HTMLDivElement>('#pick-readout');
+  private readonly clockValue = requireElement<HTMLElement>('#hud-clock');
+  private readonly timeScaleValue = requireElement<HTMLElement>('#hud-time-scale');
+  private readonly speedValue = requireElement<HTMLElement>('#hud-speed');
+  private readonly steeringValue = requireElement<HTMLElement>('#hud-steering');
+  private readonly crossTrackNowValue = requireElement<HTMLElement>('#hud-cross-track-now');
+  private readonly crossTrackStatsValue = requireElement<HTMLElement>('#hud-cross-track-stats');
+  private readonly routeLengthValue = requireElement<HTMLElement>('#hud-route-length');
+  private readonly worldCountsLine = requireElement<HTMLElement>('#hud-world-counts');
   private readonly graphToggleButton = requireElement<HTMLButtonElement>('#graph-toggle');
   private readonly cameraModeButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-camera-mode]')];
+  private readonly textCache = new Map<HTMLElement, string>();
 
   showLoading(message: string): void {
     this.statusOverlay.textContent = message;
     this.statusOverlay.dataset['state'] = 'loading';
     this.statusOverlay.hidden = false;
+    this.setRidePanelVisible(false);
   }
 
   showError(title: string, detail: string): void {
@@ -41,20 +58,41 @@ export class Hud {
     this.statusOverlay.append(heading, body);
     this.statusOverlay.dataset['state'] = 'error';
     this.statusOverlay.hidden = false;
+    this.setRidePanelVisible(false);
   }
 
   hideStatus(): void {
     this.statusOverlay.hidden = true;
+    this.setRidePanelVisible(true);
+  }
+
+  setRidePanelVisible(visible: boolean): void {
+    this.ridePanelRoot.hidden = !visible;
   }
 
   setWorldCounts(world: WorldData): void {
-    this.nodeCountValue.textContent = world.nodes.length.toLocaleString();
-    this.edgeCountValue.textContent = world.edges.length.toLocaleString();
-    this.buildingCountValue.textContent = world.buildings.length.toLocaleString();
+    this.worldCountsLine.textContent = [
+      `${world.nodes.length.toLocaleString()} nodes`,
+      `${world.edges.length.toLocaleString()} edges`,
+      `${world.buildings.length.toLocaleString()} buildings`,
+    ].join(' · ');
   }
 
   setFramesPerSecond(framesPerSecond: number): void {
     this.fpsValue.textContent = String(Math.round(framesPerSecond));
+  }
+
+  setTelemetry(telemetry: TelemetryView): void {
+    this.setText(this.clockValue, formatClock(telemetry.simTimeSeconds));
+    this.setText(this.timeScaleValue, `${telemetry.timeScale}×`);
+    this.setText(this.speedValue, `${Math.round(telemetry.speedMph)} mph`);
+    this.setText(this.steeringValue, formatSignedDegrees(telemetry.steeringDegrees));
+    this.setText(this.crossTrackNowValue, `${telemetry.crossTrackNowMeters.toFixed(2)} m`);
+    this.setText(
+      this.crossTrackStatsValue,
+      `${telemetry.crossTrackMeanMeters.toFixed(2)} / ${telemetry.crossTrackMaxMeters.toFixed(2)} m`,
+    );
+    this.setText(this.routeLengthValue, `${(telemetry.routeLengthMeters / METERS_PER_KILOMETER).toFixed(2)} km`);
   }
 
   setCameraMode(mode: CameraMode): void {
@@ -66,11 +104,6 @@ export class Hud {
 
   setGraphVisible(visible: boolean): void {
     this.graphToggleButton.setAttribute('aria-pressed', String(visible));
-  }
-
-  showPickedNode(node: WorldNode): void {
-    this.pickReadout.textContent = `Node ${node.id} · (${node.x.toFixed(1)}, ${node.y.toFixed(1)})`;
-    this.pickReadout.hidden = false;
   }
 
   onCameraModeRequested(handler: (mode: CameraMode) => void): void {
@@ -86,5 +119,13 @@ export class Hud {
 
   onGraphToggleRequested(handler: () => void): void {
     this.graphToggleButton.addEventListener('click', handler);
+  }
+
+  private setText(element: HTMLElement, text: string): void {
+    if (this.textCache.get(element) === text) {
+      return;
+    }
+    this.textCache.set(element, text);
+    element.textContent = text;
   }
 }
