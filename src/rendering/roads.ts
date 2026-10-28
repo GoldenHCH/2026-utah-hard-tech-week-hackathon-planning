@@ -261,6 +261,9 @@ export function createRoadNetwork(world: WorldData): Group {
   };
 
   for (const edge of world.edges) {
+    if (edge.oppositeEdgeId !== undefined && edge.oppositeEdgeId < edge.id) {
+      continue;
+    }
     const polyline = toScenePolyline(edge.points);
     appendRibbon(surfaceBuffersFor(edge.highway), polyline, edge.width / 2, HIGHWAY_COLORS[edge.highway]);
     appendLaneDashes(markingBuffers, polyline, edge);

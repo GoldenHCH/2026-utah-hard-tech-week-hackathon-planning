@@ -1,13 +1,12 @@
-import type { CarState, WorldData } from './simulation/types';
+import type { CarState } from './simulation/types';
+import { loadWorld } from './simulation/world';
+import type { World } from './simulation/world';
 import { Hud } from './rendering/hud';
-import { loadWorldDataForRendering } from './rendering/world-loader';
 import { startWorldRenderer } from './rendering/world-renderer';
 
-function createParkedCarState(world: WorldData): CarState {
-  const homeLandmark = world.landmarks.find((landmark) => landmark.kind === 'home');
-  const parkingNode =
-    world.nodes.find((node) => node.id === homeLandmark?.nodeId) ?? world.nodes[0] ?? { id: -1, x: 0, y: 0 };
-  const outgoingEdge = world.edges.find((edge) => edge.from === parkingNode.id);
+function createParkedCarState(world: World): CarState {
+  const parkingNode = world.nodeById(world.landmark('home').nodeId);
+  const outgoingEdge = world.outgoingEdges(parkingNode.id)[0];
   const firstPoint = outgoingEdge?.points[0];
   const secondPoint = outgoingEdge?.points[1];
   const heading =
@@ -18,9 +17,9 @@ function createParkedCarState(world: WorldData): CarState {
 async function bootstrap(): Promise<void> {
   const hud = new Hud();
   hud.showLoading('Loading downtown Salt Lake City…');
-  let world: WorldData;
+  let world: World;
   try {
-    world = await loadWorldDataForRendering();
+    world = await loadWorld();
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     hud.showError('The city map could not be loaded.', `${detail} Check that the dev server is running, then reload.`);
@@ -28,7 +27,12 @@ async function bootstrap(): Promise<void> {
     return;
   }
   const carState = createParkedCarState(world);
-  startWorldRenderer({ world, carState, hud });
+  startWorldRenderer({
+    world: world.data,
+    carState,
+    hud,
+    nearestNode: (point) => world.nearestNode(point),
+  });
   hud.hideStatus();
 }
 

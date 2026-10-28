@@ -1,28 +1,15 @@
 import { Mesh, MeshBasicMaterial, Plane, Raycaster, RingGeometry, Vector2, Vector3 } from 'three';
 import type { Camera } from 'three';
-import type { WorldNode } from '../simulation/types';
+import type { Point, WorldNode } from '../simulation/types';
 import { sceneXFromWorld, sceneZFromWorld, worldXFromScene, worldYFromScene } from './coordinates';
 
 const MAXIMUM_TAP_MOVEMENT_PIXELS = 6;
 const MAXIMUM_TAP_DURATION_MS = 500;
 
-export function findNearestNodeForRendering(nodes: readonly WorldNode[], worldX: number, worldY: number): WorldNode | undefined {
-  let nearest: WorldNode | undefined;
-  let nearestDistanceSquared = Number.POSITIVE_INFINITY;
-  for (const node of nodes) {
-    const distanceSquared = (node.x - worldX) ** 2 + (node.y - worldY) ** 2;
-    if (distanceSquared < nearestDistanceSquared) {
-      nearestDistanceSquared = distanceSquared;
-      nearest = node;
-    }
-  }
-  return nearest;
-}
-
 export interface NodePickerOptions {
   readonly domElement: HTMLElement;
   readonly getCamera: () => Camera;
-  readonly nodes: readonly WorldNode[];
+  readonly nearestNode: (point: Point) => WorldNode;
   readonly onPick: (node: WorldNode) => void;
 }
 
@@ -62,10 +49,7 @@ export function attachNodePicker(options: NodePickerOptions): void {
     if (!raycaster.ray.intersectPlane(groundPlane, groundHit)) {
       return;
     }
-    const nearest = findNearestNodeForRendering(options.nodes, worldXFromScene(groundHit.x), worldYFromScene(groundHit.z));
-    if (nearest) {
-      options.onPick(nearest);
-    }
+    options.onPick(options.nearestNode([worldXFromScene(groundHit.x), worldYFromScene(groundHit.z)]));
   });
 }
 

@@ -1,4 +1,4 @@
-import type { CarState, WorldData } from '../simulation/types';
+import type { CarState, Point, WorldData, WorldNode } from '../simulation/types';
 import { CameraRig } from './cameras';
 import type { CameraMode } from './cameras';
 import { createBuildingMesh } from './buildings';
@@ -25,9 +25,10 @@ export interface WorldRendererOptions {
   readonly world: WorldData;
   readonly carState: CarState;
   readonly hud: Hud;
+  readonly nearestNode: (point: Point) => WorldNode;
 }
 
-export function startWorldRenderer({ world, carState, hud }: WorldRendererOptions): void {
+export function startWorldRenderer({ world, carState, hud, nearestNode }: WorldRendererOptions): void {
   const container = hud.sceneRoot;
   const { renderer, labelRenderer, scene } = createSceneContext(container, world.bounds);
 
@@ -80,7 +81,7 @@ export function startWorldRenderer({ world, carState, hud }: WorldRendererOption
   attachNodePicker({
     domElement: renderer.domElement,
     getCamera: () => cameraRig.activeCamera,
-    nodes: world.nodes,
+    nearestNode,
     onPick: (node) => {
       console.log(`Picked node ${node.id} at (${node.x}, ${node.y})`);
       hud.showPickedNode(node);
