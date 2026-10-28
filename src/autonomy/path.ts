@@ -83,6 +83,7 @@ const swallowToleranceMeters = 0.01;
 const laneChangeJoinSine = Math.sin((4 * Math.PI) / 180);
 const preferredLaneStrategies: ILaneStrategyAttempt[] = [
   { strategy: 'turn-lanes', extraWindowTurnRadians: (10 * Math.PI) / 180 },
+  { strategy: 'centerline-u-turns', extraWindowTurnRadians: (10 * Math.PI) / 180 },
   { strategy: 'curbside', extraWindowTurnRadians: (25 * Math.PI) / 180 },
   { strategy: 'inner-lanes', extraWindowTurnRadians: (25 * Math.PI) / 180 },
 ];

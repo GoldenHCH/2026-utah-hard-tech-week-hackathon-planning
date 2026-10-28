@@ -103,7 +103,7 @@ export function planEdgeLanes(
   const laneSets = edges.map((edge, edgeIndex) => {
     const touchesUTurn = turns[edgeIndex] === 'u-turn' || turns[edgeIndex - 1] === 'u-turn';
 
-    return strategyLaneOffsets(edge, touchesUTurn ? 'legacy' : strategy, options.laneOffsetMeters);
+    return strategyLaneOffsets(edge, edgeStrategy(strategy, touchesUTurn), options.laneOffsetMeters);
   });
   const spanLengths = spans.map((span) => span.toDistance - span.fromDistance);
   const exitTargets = planExitTargets(laneSets, turns, spanLengths);
@@ -429,6 +429,14 @@ function classifyTurn(incoming: IRoadEdge, outgoing: IRoadEdge): LaneTurn {
   }
 
   return 'straight';
+}
+
+function edgeStrategy(strategy: LaneStrategy, touchesUTurn: boolean): LaneStrategy {
+  if (!touchesUTurn) {
+    return strategy === 'centerline-u-turns' ? 'turn-lanes' : strategy;
+  }
+
+  return strategy === 'centerline-u-turns' || strategy === 'legacy' ? 'legacy' : 'inner-lanes';
 }
 
 function strategyLaneOffsets(edge: IRoadEdge, strategy: LaneStrategy, fallbackOffsetMeters: number): number[] {

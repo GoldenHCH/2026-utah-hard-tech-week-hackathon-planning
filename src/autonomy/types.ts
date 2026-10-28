@@ -24,7 +24,7 @@ export interface IRoadEdge {
 
 export type LaneTurn = 'left' | 'right' | 'straight' | 'u-turn' | 'end';
 
-export type LaneStrategy = 'turn-lanes' | 'curbside' | 'inner-lanes' | 'legacy';
+export type LaneStrategy = 'turn-lanes' | 'centerline-u-turns' | 'curbside' | 'inner-lanes' | 'legacy';
 
 export interface ILaneKeyframe {
   distanceAlongEdgeMeters: number;
