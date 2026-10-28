@@ -1,4 +1,4 @@
-import type { CarState, Point, WorldData, WorldNode } from '../simulation/types';
+import type { CarState, Point, WorldData } from '../simulation/types';
 import { CameraRig } from './cameras';
 import type { CameraMode } from './cameras';
 import { createBuildingMesh } from './buildings';
@@ -6,7 +6,9 @@ import { applyCarStateToMesh, createCarMesh, setCarHaloVisible } from './car';
 import { createGraphOverlay } from './graph-overlay';
 import type { Hud } from './hud';
 import { createLandmarkLabels } from './landmarks';
-import { attachNodePicker, createPickMarker, placePickMarker } from './node-picker';
+import { createRideOverlay } from './ride-overlay';
+import type { RideOverlay } from './ride-overlay';
+import { attachGroundPicker } from './ground-picker';
 import { createRoadNetwork } from './roads';
 import { createSceneContext } from './scene';
 
@@ -25,10 +27,23 @@ export interface WorldRendererOptions {
   readonly world: WorldData;
   readonly carState: CarState;
   readonly hud: Hud;
-  readonly nearestNode: (point: Point) => WorldNode;
+  readonly onGroundTap?: (point: Point) => void;
+  readonly onFrame?: (deltaSeconds: number) => void;
 }
 
-export function startWorldRenderer({ world, carState, hud, nearestNode }: WorldRendererOptions): void {
+export interface WorldRendererHandle {
+  readonly overlay: RideOverlay;
+  setCameraMode(mode: CameraMode): void;
+  getCameraMode(): CameraMode;
+}
+
+export function startWorldRenderer({
+  world,
+  carState,
+  hud,
+  onGroundTap,
+  onFrame,
+}: WorldRendererOptions): WorldRendererHandle {
   const container = hud.sceneRoot;
   const { renderer, labelRenderer, scene } = createSceneContext(container, world.bounds);
 
@@ -43,8 +58,8 @@ export function startWorldRenderer({ world, carState, hud, nearestNode }: WorldR
   const graphOverlay = createGraphOverlay(world);
   scene.add(graphOverlay);
 
-  const pickMarker = createPickMarker();
-  scene.add(pickMarker);
+  const overlay = createRideOverlay();
+  scene.add(overlay.group);
 
   const cameraRig = new CameraRig(renderer.domElement, world.bounds, carState);
 
@@ -78,16 +93,13 @@ export function startWorldRenderer({ world, carState, hud, nearestNode }: WorldR
     }
   });
 
-  attachNodePicker({
-    domElement: renderer.domElement,
-    getCamera: () => cameraRig.activeCamera,
-    nearestNode,
-    onPick: (node) => {
-      console.log(`Picked node ${node.id} at (${node.x}, ${node.y})`);
-      hud.showPickedNode(node);
-      placePickMarker(pickMarker, node);
-    },
-  });
+  if (onGroundTap) {
+    attachGroundPicker({
+      domElement: renderer.domElement,
+      getCamera: () => cameraRig.activeCamera,
+      onTap: onGroundTap,
+    });
+  }
 
   const resizeToContainer = (): void => {
     const width = Math.max(container.clientWidth, 1);
@@ -108,6 +120,7 @@ export function startWorldRenderer({ world, carState, hud, nearestNode }: WorldR
       previousFrameTime === null ? 0 : Math.min((frameTime - previousFrameTime) / 1000, MAXIMUM_FRAME_DELTA_SECONDS);
     previousFrameTime = frameTime;
 
+    onFrame?.(deltaSeconds);
     applyCarStateToMesh(carMesh, carState);
     cameraRig.update(deltaSeconds, carState);
     const activeCamera = cameraRig.activeCamera;
@@ -122,4 +135,10 @@ export function startWorldRenderer({ world, carState, hud, nearestNode }: WorldR
       lastReportTime = frameTime;
     }
   });
+
+  return {
+    overlay,
+    setCameraMode,
+    getCameraMode: () => cameraRig.currentMode,
+  };
 }
