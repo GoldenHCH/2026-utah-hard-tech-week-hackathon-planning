@@ -13,7 +13,8 @@
     "ride-check": "tsx scripts/ride-check.ts",
     "record-driving": "tsx scripts/record-driving.ts",
     "train-driver": "bash scripts/train-driver.sh",
-    "eval-policy": "tsx scripts/eval-policy.ts"
+    "eval-policy": "tsx scripts/eval-policy.ts",
+    "results": "tsx scripts/results.ts"
   },
   "dependencies": {
     "three": "0.186.1"

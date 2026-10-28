@@ -2,47 +2,16 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createNeuralPolicy, classicalPolicyDescriptor, validateDrivingPolicyModel } from '../src/autonomy/learned/policy';
 import { createSafeguardedPolicy } from '../src/autonomy/learned/safety';
-import type { IControlPolicyDescriptor, IDrivingPolicyModel, ISafeguardedPolicy } from '../src/autonomy/learned/types';
-import { RideDriver } from '../src/autonomy/ride';
-import type { RideState } from '../src/autonomy/ride';
+import type { IDrivingPolicyModel } from '../src/autonomy/learned/types';
 import { defaultVehicleParameters } from '../src/autonomy/types';
 import { buildDemoRide, buildHeldOutRoutes, loadSlcMap, streetNameLocator } from './lib/driving-routes';
-import type { IDrivingRoute, ISlcMap } from './lib/driving-routes';
+import { driveRide } from './lib/ride-run';
+import type { IRunMetrics } from './lib/ride-run';
 
 interface ICliOptions {
   modelPath: string;
   outPath: string;
 }
-
-interface IRunMetrics {
-  routeName: string;
-  seenInTraining: boolean;
-  driverLabel: string;
-  completed: boolean;
-  outcome: string;
-  meanCrossTrackMeters: number;
-  maxCrossTrackMeters: number;
-  oscillationsPerKm: number;
-  distanceKm: number;
-  stopErrorMeters: number | null;
-  predictedSeconds: number | null;
-  actualSeconds: number | null;
-  fallbackCount: number;
-  firstFallback: string;
-}
-
-const tickSeconds = 0.02;
-const idleStepSeconds = 1;
-const windowOpensAtSeconds = 9 * 3600;
-const windowClosesAtSeconds = 17 * 3600;
-const startClockSeconds = 13.5 * 3600;
-const boardingWaitSeconds = 20;
-const returnBufferSeconds = 300;
-const rideLimitSeconds = 20 * 60;
-const steeringDeadbandRadians = (0.5 * Math.PI) / 180;
-const drivingStates: RideState[] = ['DRIVING_TO_PICKUP', 'DRIVING_TO_DESTINATION', 'RETURNING_TO_OWNER'];
-const arrivalStates: RideState[] = ['ARRIVED_AT_PICKUP', 'TRIP_COMPLETED', 'PARKED_AT_OWNER'];
-const stopPattern = /stopped ([\d.]+) m from target/;
 
 function parseOptions(argv: string[]): ICliOptions {
   const options: ICliOptions = { modelPath: 'public/models/driving-policy.json', outPath: 'docs/ai-driver-results.md' };
@@ -60,104 +29,6 @@ function parseOptions(argv: string[]): ICliOptions {
   }
 
   return options;
-}
-
-function runRide(
-  map: ISlcMap,
-  route: IDrivingRoute,
-  descriptor: IControlPolicyDescriptor,
-  safeguard: ISafeguardedPolicy | null,
-): IRunMetrics {
-  const driver = new RideDriver({
-    graph: map.graph,
-    ownerHome: route.home,
-    windowOpensAtSeconds,
-    windowClosesAtSeconds,
-    boardingWaitSeconds,
-    returnBufferSeconds,
-    vehicleParameters: defaultVehicleParameters,
-    controlPolicy: safeguard?.policy ?? descriptor.policy,
-  });
-
-  while (driver.getTimeSeconds() < startClockSeconds) {
-    driver.tick(idleStepSeconds);
-  }
-
-  const decision = driver.requestRide({ id: route.name, pickup: route.pickup, destination: route.destination });
-  const metrics: IRunMetrics = {
-    routeName: route.name,
-    seenInTraining: route.name === 'demo',
-    driverLabel: safeguard ? `${descriptor.label} + safety` : descriptor.label,
-    completed: false,
-    outcome: decision.accepted ? 'timed out' : `declined: ${decision.reason}`,
-    meanCrossTrackMeters: 0,
-    maxCrossTrackMeters: 0,
-    oscillationsPerKm: 0,
-    distanceKm: 0,
-    stopErrorMeters: null,
-    predictedSeconds: decision.predictedReturnAtSeconds === null ? null : decision.predictedReturnAtSeconds - decision.decidedAtSeconds,
-    actualSeconds: null,
-    fallbackCount: 0,
-    firstFallback: '',
-  };
-
-  if (!decision.accepted) {
-    return metrics;
-  }
-
-  let previous = driver.getVehicle();
-  let crossTrackSum = 0;
-  let crossTrackTicks = 0;
-  let distanceMeters = 0;
-  let lastSteeringSign = 0;
-  let signChanges = 0;
-
-  while (driver.getTimeSeconds() - decision.decidedAtSeconds < rideLimitSeconds && driver.getState() !== 'PARKED_AT_OWNER') {
-    const tick = driver.tick(tickSeconds);
-
-    if (!drivingStates.includes(tick.state)) {
-      previous = tick.vehicle;
-      continue;
-    }
-
-    const crossTrack = Math.abs(tick.crossTrackErrorMeters);
-    crossTrackSum += crossTrack;
-    crossTrackTicks++;
-    metrics.maxCrossTrackMeters = Math.max(metrics.maxCrossTrackMeters, crossTrack);
-    distanceMeters += Math.hypot(tick.vehicle.x - previous.x, tick.vehicle.y - previous.y);
-    previous = tick.vehicle;
-
-    if (Math.abs(tick.vehicle.steeringAngle) > steeringDeadbandRadians) {
-      const sign = Math.sign(tick.vehicle.steeringAngle);
-
-      if (lastSteeringSign !== 0 && sign !== lastSteeringSign) {
-        signChanges++;
-      }
-
-      lastSteeringSign = sign;
-    }
-  }
-
-  const stopErrors = driver
-    .getTimeline()
-    .filter((entry) => arrivalStates.includes(entry.state))
-    .map((entry) => Number.parseFloat(stopPattern.exec(entry.detail)?.[1] ?? 'NaN'))
-    .filter((value) => Number.isFinite(value));
-  const actualReturn = driver.getActualReturnAtSeconds();
-  const events = safeguard?.getEvents() ?? [];
-  const firstEvent = events[0];
-
-  metrics.completed = driver.getState() === 'PARKED_AT_OWNER';
-  metrics.outcome = metrics.completed ? 'parked' : `stuck in ${driver.getState()}`;
-  metrics.meanCrossTrackMeters = crossTrackTicks > 0 ? crossTrackSum / crossTrackTicks : 0;
-  metrics.distanceKm = distanceMeters / 1000;
-  metrics.oscillationsPerKm = distanceMeters > 0 ? signChanges / metrics.distanceKm : 0;
-  metrics.stopErrorMeters = stopErrors.length > 0 ? stopErrors.reduce((sum, value) => sum + value, 0) / stopErrors.length : null;
-  metrics.actualSeconds = actualReturn === null ? null : actualReturn - decision.decidedAtSeconds;
-  metrics.fallbackCount = events.length;
-  metrics.firstFallback = firstEvent ? `${firstEvent.streetName} (${firstEvent.reason})` : '';
-
-  return metrics;
 }
 
 function formatOptional(value: number | null, digits: number): string {
@@ -208,11 +79,11 @@ function main(): void {
   const rows: IRunMetrics[] = [];
 
   for (const route of routes) {
-    rows.push(runRide(map, route, classicalPolicyDescriptor, null));
+    rows.push(driveRide(map, route, classicalPolicyDescriptor, null).metrics);
 
     if (neural) {
       const safeguard = createSafeguardedPolicy(neural.policy, classicalPolicyDescriptor.policy, { locateStreetName });
-      rows.push(runRide(map, route, neural, safeguard));
+      rows.push(driveRide(map, route, neural, safeguard).metrics);
     }
   }
 
