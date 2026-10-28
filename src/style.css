@@ -113,6 +113,14 @@ body,
   min-width: 150px;
 }
 
+.hud-toggle {
+  display: none;
+}
+
+.landmark-label-anchor {
+  pointer-events: none;
+}
+
 .hud-title {
   margin: 0 0 6px;
   font-size: 14px;
@@ -1067,5 +1075,52 @@ body,
 
   .ride-button {
     min-height: 40px;
+  }
+}
+
+@media (max-width: 480px) {
+  .hud-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .hud-panel[data-collapsed='true'] .hud-title {
+    margin: 0;
+  }
+
+  .hud-panel[data-collapsed='true'] .hud-title span,
+  .hud-panel[data-collapsed='true'] .hud-details {
+    display: none;
+  }
+
+  .hud-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 28px;
+    margin: -4px -4px -4px 0;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .hud-toggle-chevron {
+    width: 6px;
+    height: 6px;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: translateY(-2px) rotate(45deg);
+  }
+
+  .hud-toggle[aria-expanded='true'] .hud-toggle-chevron {
+    transform: translateY(1px) rotate(-135deg);
   }
 }

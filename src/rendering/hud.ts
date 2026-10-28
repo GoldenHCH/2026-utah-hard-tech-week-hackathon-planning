@@ -42,8 +42,21 @@ export class Hud {
   private readonly routeLengthValue = requireElement<HTMLElement>('#hud-route-length');
   private readonly worldCountsLine = requireElement<HTMLElement>('#hud-world-counts');
   private readonly graphToggleButton = requireElement<HTMLButtonElement>('#graph-toggle');
+  private readonly hudPanel = requireElement<HTMLElement>('#hud-panel');
+  private readonly hudToggleButton = requireElement<HTMLButtonElement>('#hud-toggle');
+  private readonly hudSummary = requireElement<HTMLElement>('#hud-summary');
+  private driverSummary = '';
+  private timeScaleSummary = '';
   private readonly cameraModeButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-camera-mode]')];
   private readonly textCache = new Map<HTMLElement, string>();
+
+  constructor() {
+    this.hudToggleButton.addEventListener('click', () => {
+      const collapsed = this.hudPanel.dataset['collapsed'] !== 'true';
+      this.hudPanel.dataset['collapsed'] = String(collapsed);
+      this.hudToggleButton.setAttribute('aria-expanded', String(!collapsed));
+    });
+  }
 
   showLoading(message: string): void {
     this.statusOverlay.textContent = message;
@@ -88,6 +101,8 @@ export class Hud {
   setTelemetry(telemetry: TelemetryView, clockSecondsOfDay: number): void {
     this.setText(this.clockValue, formatClock(clockSecondsOfDay));
     this.setText(this.timeScaleValue, `${telemetry.timeScale}×`);
+    this.timeScaleSummary = `${telemetry.timeScale}×`;
+    this.renderSummary();
     this.setText(this.speedValue, `${Math.round(telemetry.speedMph)} mph`);
     this.setText(this.steeringValue, formatSignedDegrees(telemetry.steeringDegrees));
     this.setText(this.crossTrackNowValue, `${telemetry.crossTrackNowMeters.toFixed(2)} m`);
@@ -101,6 +116,8 @@ export class Hud {
   setDriverStatus(status: IDriverStatus): void {
     const detail = status.kind === 'neural' ? `${status.parameterCount.toLocaleString()} params` : 'pure pursuit';
     this.setText(this.driverValue, `${status.label} · ${detail}`);
+    this.driverSummary = status.label;
+    this.renderSummary();
   }
 
   setCameraMode(mode: CameraMode): void {
@@ -127,6 +144,10 @@ export class Hud {
 
   onGraphToggleRequested(handler: () => void): void {
     this.graphToggleButton.addEventListener('click', handler);
+  }
+
+  private renderSummary(): void {
+    this.setText(this.hudSummary, `${this.driverSummary} · ${this.timeScaleSummary}`);
   }
 
   private setText(element: HTMLElement, text: string): void {

@@ -10,22 +10,30 @@
     <div id="app">
       <div id="scene-root" class="scene-root"></div>
 
-      <section class="hud-panel" aria-label="Simulation status">
-        <h1 class="hud-title">Veylo <span>Downtown SLC</span></h1>
-        <dl class="hud-stats">
-          <div><dt>Clock</dt><dd id="hud-clock">–</dd></div>
-          <div><dt>Time</dt><dd id="hud-time-scale">1×</dd></div>
-          <div><dt>Speed</dt><dd id="hud-speed">0 mph</dd></div>
-          <div><dt>Steering</dt><dd id="hud-steering">0.0°</dd></div>
-          <div><dt>Cross-track</dt><dd id="hud-cross-track-now">0.00 m</dd></div>
-          <div><dt>Mean / max</dt><dd id="hud-cross-track-stats">0.00 / 0.00 m</dd></div>
-          <div><dt>Route</dt><dd id="hud-route-length">0.00 km</dd></div>
-          <div><dt>View</dt><dd id="hud-view">Orbit</dd></div>
-          <div><dt>Driver</dt><dd id="hud-driver">–</dd></div>
-          <div class="hud-stat-secondary"><dt>FPS</dt><dd id="hud-fps">–</dd></div>
-        </dl>
-        <div id="driver-control" class="driver-control"></div>
-        <p id="hud-world-counts" class="hud-world-counts"></p>
+      <section id="hud-panel" class="hud-panel" aria-label="Simulation status" data-collapsed="true">
+        <div class="hud-header">
+          <h1 class="hud-title">Veylo <span>Downtown SLC</span></h1>
+          <button type="button" id="hud-toggle" class="hud-toggle" aria-expanded="false" aria-controls="hud-details">
+            <span id="hud-summary"></span>
+            <span class="hud-toggle-chevron" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div id="hud-details" class="hud-details">
+          <dl class="hud-stats">
+            <div><dt>Clock</dt><dd id="hud-clock">–</dd></div>
+            <div><dt>Time</dt><dd id="hud-time-scale">1×</dd></div>
+            <div><dt>Speed</dt><dd id="hud-speed">0 mph</dd></div>
+            <div><dt>Steering</dt><dd id="hud-steering">0.0°</dd></div>
+            <div><dt>Cross-track</dt><dd id="hud-cross-track-now">0.00 m</dd></div>
+            <div><dt>Mean / max</dt><dd id="hud-cross-track-stats">0.00 / 0.00 m</dd></div>
+            <div><dt>Route</dt><dd id="hud-route-length">0.00 km</dd></div>
+            <div><dt>View</dt><dd id="hud-view">Orbit</dd></div>
+            <div><dt>Driver</dt><dd id="hud-driver">–</dd></div>
+            <div class="hud-stat-secondary"><dt>FPS</dt><dd id="hud-fps">–</dd></div>
+          </dl>
+          <div id="driver-control" class="driver-control"></div>
+          <p id="hud-world-counts" class="hud-world-counts"></p>
+        </div>
       </section>
 
       <nav class="toolbar" aria-label="View controls">
