@@ -182,13 +182,23 @@ function checkPlainRide(world: World): void {
 function planLegLanes(world: World, legs: [IRoadLocation, IRoadLocation][]): IJunctionLeg[] {
   const graph = buildRoadGraph(world);
 
-  return legs.flatMap(([from, to]) => {
-    const trip = planTrip(graph, from, to);
+  const planned: IJunctionLeg[] = [];
+  let stoppedAt: IRoadLocation | null = null;
 
-    return trip.kind === 'found'
-      ? [{ lanePath: buildTripLanePath(graph, trip), referencePath: buildTripLanePath(graph, trip, {}, 'legacy').path }]
-      : [];
-  });
+  for (const [from, to] of legs) {
+    const trip = planTrip(graph, stoppedAt ?? from, to);
+
+    if (trip.kind !== 'found') {
+      continue;
+    }
+
+    const lanePath = buildTripLanePath(graph, trip);
+    const lastPlan = lanePath.lanePlans[lanePath.lanePlans.length - 1];
+    stoppedAt = lastPlan ? { edgeId: lastPlan.edgeId, distanceAlongEdgeMeters: lastPlan.toDistanceMeters } : to;
+    planned.push({ lanePath, referencePath: buildTripLanePath(graph, trip, {}, 'legacy').path });
+  }
+
+  return planned;
 }
 
 function isCleanOnReference(junction: IStraightJunction): boolean {

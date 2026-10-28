@@ -39,9 +39,10 @@ const shortEdgeMeters = 2 * minimumLaneChangeMeters;
 const laneMergeMeters = 2.5;
 const uTurnConnectorMeters = 25;
 const straightTransitionMeters = 50;
-const stepMergeMeters = 50;
+const stepMergeMeters = 60;
 const turnClearanceMeters = 15;
 const routeEndClearanceMeters = 5;
+const terminalReachMeters = 10;
 
 export function travelLaneOffsets(edge: IRoadEdge, fallbackOffsetMeters: number = defaultLaneOffsetMeters): number[] {
   const lanes = edge.lanes ?? 0;
@@ -88,8 +89,9 @@ export function planEdgeLanes(
   const spans = edges.map((edge, edgeIndex) => {
     const edgeLength = polylineLength(edge.points);
     const fromDistance = edgeIndex === 0 ? clamp(options.startDistanceMeters, 0, edgeLength) : 0;
-    const toDistance =
-      edgeIndex === edges.length - 1 ? clamp(options.endDistanceMeters, fromDistance, edgeLength) : edgeLength;
+    const requestedEnd = clamp(options.endDistanceMeters, fromDistance, edgeLength);
+    const reachableEnd = edges.length > 1 ? Math.min(edgeLength, Math.max(requestedEnd, terminalReachMeters)) : requestedEnd;
+    const toDistance = edgeIndex === edges.length - 1 ? reachableEnd : edgeLength;
 
     return { fromDistance, toDistance };
   });
