@@ -4,6 +4,8 @@ import { poseAtLocation } from './autonomy/path';
 import type { IRoadLocation } from './autonomy/types';
 import { DemoScenario } from './integration/demo-scenario';
 import type { DemoStep } from './integration/demo-scenario';
+import { createNeuralPolicy } from './autonomy/learned/policy';
+import type { IDrivingPolicyModel } from './autonomy/learned/types';
 import { RideSimulation } from './integration/ride-simulation';
 import type { IRideSnapshot } from './integration/ride-simulation';
 import { describeRoadLocation, pickRoadLocation, roadLocationAtNode } from './integration/world-to-road-graph';
@@ -13,6 +15,7 @@ import type { World } from './simulation/world';
 import { Hud } from './rendering/hud';
 import { startWorldRenderer } from './rendering/world-renderer';
 import type { WorldRendererHandle } from './rendering/world-renderer';
+import { DriverToggle } from './ui/driver-toggle';
 import { RidePanel } from './ui/ride-panel';
 
 interface IAppState {
@@ -32,6 +35,7 @@ const landmarkStandoffMeters = 8;
 const busyMessageMilliseconds = 3000;
 const carBusyMessage = 'Car is on a trip.';
 const demoBusyMessage = 'Demo is running. Press Reset to pick your own ride.';
+const drivingPolicyModelUrl = '/models/driving-policy.json';
 const firstRideDemoSteps: readonly DemoStep[] = ['first-request', 'first-ride', 'advancing-clock'];
 
 function landmarkStop(world: World, simulation: RideSimulation, kind: LandmarkKind): IRideStop {
@@ -55,6 +59,25 @@ function copyCarState(target: CarState, source: CarState): void {
   target.steering = source.steering;
 }
 
+async function loadNeuralDescriptor(simulation: RideSimulation): Promise<boolean> {
+  try {
+    const response = await fetch(drivingPolicyModelUrl);
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    const model = JSON.parse(await response.text()) as IDrivingPolicyModel;
+    simulation.setNeuralDescriptor(createNeuralPolicy(model));
+
+    return true;
+  } catch (error) {
+    console.info(`Neural driving policy not loaded from ${drivingPolicyModelUrl}; using the classical driver.`, error);
+
+    return false;
+  }
+}
+
 async function bootstrap(): Promise<void> {
   const hud = new Hud();
   hud.showLoading('Loading downtown Salt Lake City…');
@@ -71,6 +94,9 @@ async function bootstrap(): Promise<void> {
   }
 
   const simulation = new RideSimulation(world);
+  const neuralAvailable = await loadNeuralDescriptor(simulation);
+  const driverToggle = new DriverToggle(hud.driverControlRoot);
+  driverToggle.setSelectHandler((kind) => simulation.setDriverKind(kind));
   const demo = new DemoScenario(simulation);
   const carState: CarState = { ...simulation.getSnapshot().car };
   const airportStop = landmarkStop(world, simulation, 'airport');
@@ -242,6 +268,8 @@ async function bootstrap(): Promise<void> {
     }
 
     hud.setTelemetry(snapshot.telemetry, snapshot.window.nowSeconds);
+    hud.setDriverStatus(snapshot.driver);
+    driverToggle.render(snapshot.driver, neuralAvailable, simulation.getSelectedDriverKind());
     panel.render(
       buildRidePanelModel({
         snapshot,
