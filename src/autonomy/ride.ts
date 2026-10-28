@@ -4,6 +4,7 @@ import { planTrip } from './planner';
 import { buildSpeedProfile, predictTravelTimeSeconds } from './speed';
 import { stepVehicle } from './vehicle';
 import { defaultVehicleParameters } from './types';
+import type { ControlPolicy } from './learned/types';
 import type {
   IDrivablePath,
   IPose,
@@ -41,6 +42,7 @@ export interface IRideDriverConfig {
   boardingWaitSeconds: number;
   returnBufferSeconds: number;
   vehicleParameters: IVehicleParameters;
+  controlPolicy: ControlPolicy;
 }
 
 export interface ILegPrediction {
@@ -111,6 +113,7 @@ export class RideDriver {
       boardingWaitSeconds: 30,
       returnBufferSeconds: 300,
       vehicleParameters: defaultVehicleParameters,
+      controlPolicy: computeControl,
       ...config,
     };
     this.timeSeconds = this.config.windowOpensAtSeconds;
@@ -353,7 +356,7 @@ export class RideDriver {
       return;
     }
 
-    const output = computeControl(this.vehicle, leg.path, leg.profile, leg.tracking, this.config.vehicleParameters);
+    const output = this.config.controlPolicy(this.vehicle, leg.path, leg.profile, leg.tracking, this.config.vehicleParameters);
     leg.tracking = output.tracking;
     this.crossTrackErrorMeters = output.crossTrackErrorMeters;
     this.vehicle = stepVehicle(this.vehicle, output.command, this.config.vehicleParameters, dt);
