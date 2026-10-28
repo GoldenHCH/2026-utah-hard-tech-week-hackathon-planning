@@ -29,6 +29,8 @@ export type LaneStrategy = 'turn-lanes' | 'curbside' | 'inner-lanes' | 'legacy';
 export interface ILaneKeyframe {
   distanceAlongEdgeMeters: number;
   offsetMeters: number;
+  easeFromShare?: number;
+  easeToShare?: number;
 }
 
 export interface ILaneChangeWindow {

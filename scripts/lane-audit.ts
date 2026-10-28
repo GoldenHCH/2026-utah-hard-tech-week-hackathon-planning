@@ -1,7 +1,8 @@
 import { pointAlongPolyline, polylineLength, projectOntoPolyline } from '../src/autonomy/geometry';
 import { laneChangeWindows, laneDividerOffsets } from '../src/autonomy/lanes';
 import { defaultPathBuildOptions } from '../src/autonomy/path';
-import type { IEdgeLanePlan, IPoint, IRoadEdge, IRoadGraph } from '../src/autonomy/types';
+import { buildSpeedProfile } from '../src/autonomy/speed';
+import type { IDrivablePath, IEdgeLanePlan, ILanePath, IPathPoint, IPoint, IRoadEdge, IRoadGraph } from '../src/autonomy/types';
 
 export interface ITurnLaneTally {
   correct: number;
@@ -220,4 +221,145 @@ export function laneAuditPassed(audit: ILaneAudit): boolean {
     audit.rightTurns.misses.length === 0 &&
     audit.leftTurns.misses.length === 0
   );
+}
+
+export interface IDrivenSample {
+  x: number;
+  y: number;
+  heading: number;
+  speedMps: number;
+}
+
+export interface IStraightJunction {
+  edgeId: string;
+  nextEdgeId: string;
+  node: IPoint;
+  headingChangeDegrees: number;
+  centerlineKinkDegrees: number;
+  minSpeedShare: number;
+  maxCurvature: number;
+  referenceSpeedShare: number;
+  referenceCurvature: number;
+}
+
+export interface IJunctionLeg {
+  lanePath: ILanePath;
+  referencePath: IDrivablePath;
+}
+
+export const straightJunctionHeadingDegrees = 15;
+export const straightJunctionRadiusMeters = 30;
+export const straightJunctionClearanceMeters = 80;
+
+function headingOver(points: IPoint[], fromDistance: number, toDistance: number): number {
+  const from = pointAlongPolyline(points, fromDistance);
+  const to = pointAlongPolyline(points, toDistance);
+
+  return Math.atan2(to.y - from.y, to.x - from.x);
+}
+
+function sharpestVertexNear(polylines: IPoint[][], node: IPoint): number {
+  const joined = polylines.flatMap((points, index) => (index === 0 ? points : points.slice(1)));
+  let sharpest = 0;
+
+  for (let i = 1; i < joined.length - 1; i++) {
+    const before = joined[i - 1];
+    const vertex = joined[i];
+    const after = joined[i + 1];
+
+    if (!before || !vertex || !after || Math.hypot(vertex.x - node.x, vertex.y - node.y) > straightJunctionRadiusMeters) {
+      continue;
+    }
+
+    const turn = Math.atan2(after.y - vertex.y, after.x - vertex.x) - Math.atan2(vertex.y - before.y, vertex.x - before.x);
+    sharpest = Math.max(sharpest, Math.abs(Math.atan2(Math.sin(turn), Math.cos(turn))));
+  }
+
+  return (sharpest * 180) / Math.PI;
+}
+
+function plannedMinSpeed(path: IDrivablePath, nearPoints: IPathPoint[]): number {
+  const profile = buildSpeedProfile(path, 0);
+  const fromMeters = Math.min(...nearPoints.map((point) => point.distanceAlongPath));
+  const toMeters = Math.max(...nearPoints.map((point) => point.distanceAlongPath));
+  const speeds = profile.targetSpeedsMps.filter((_, index) => {
+    const distance = profile.distancesMeters[index] ?? Number.NaN;
+
+    return distance >= fromMeters && distance <= toMeters;
+  });
+
+  return speeds.length > 0 ? Math.min(...speeds) : 0;
+}
+
+function isAlignedWith(heading: number, reference: number): boolean {
+  return Math.cos(heading - reference) > 0.9;
+}
+
+export function auditStraightJunctions(graph: IRoadGraph, legs: IJunctionLeg[], samples: IDrivenSample[]): IStraightJunction[] {
+  const edgesById = new Map(graph.edges.map((edge) => [edge.id, edge]));
+  const junctions: IStraightJunction[] = [];
+
+  for (const { lanePath: leg, referencePath } of legs) {
+    const spanLengths = leg.lanePlans.map((plan) => plan.toDistanceMeters - plan.fromDistanceMeters);
+
+    leg.lanePlans.forEach((plan, planIndex) => {
+      const nextPlan = leg.lanePlans[planIndex + 1];
+      const edge = edgesById.get(plan.edgeId);
+      const nextEdge = nextPlan ? edgesById.get(nextPlan.edgeId) : undefined;
+
+      if (!nextPlan || !edge || !nextEdge || plan.turn !== 'straight') {
+        return;
+      }
+
+      const edgeLength = polylineLength(edge.points);
+      const incomingHeading = headingOver(edge.points, Math.max(0, edgeLength - 10), edgeLength);
+      const outgoingHeading = headingOver(nextEdge.points, 0, Math.min(polylineLength(nextEdge.points), 10));
+      const headingChangeDegrees = (Math.abs(Math.atan2(Math.sin(outgoingHeading - incomingHeading), Math.cos(outgoingHeading - incomingHeading))) * 180) / Math.PI;
+      const travelledBefore = spanLengths.slice(0, planIndex + 1).reduce((sum, length) => sum + length, 0);
+      let clearAhead = 0;
+
+      for (let ahead = planIndex + 1; ahead < leg.lanePlans.length; ahead++) {
+        clearAhead += spanLengths[ahead] ?? 0;
+
+        if (leg.lanePlans[ahead]?.turn !== 'straight') {
+          break;
+        }
+      }
+
+      if (
+        headingChangeDegrees >= straightJunctionHeadingDegrees ||
+        travelledBefore < straightJunctionClearanceMeters ||
+        clearAhead < straightJunctionClearanceMeters
+      ) {
+        return;
+      }
+
+      const node = edge.points[edge.points.length - 1] ?? { x: 0, y: 0 };
+      const isNear = (point: IPoint): boolean => Math.hypot(point.x - node.x, point.y - node.y) <= straightJunctionRadiusMeters;
+      const speedLimitMps = Math.min(edge.speedLimitMps, nextEdge.speedLimitMps);
+      const nearSamples = samples.filter((sample) => isNear(sample) && isAlignedWith(sample.heading, incomingHeading));
+      const nearPoints = leg.path.points.filter((point) => isNear(point) && isAlignedWith(point.heading, incomingHeading));
+      const nearReferencePoints = referencePath.points.filter(
+        (point) => isNear(point) && isAlignedWith(point.heading, incomingHeading),
+      );
+
+      if (nearSamples.length === 0 || nearPoints.length === 0 || nearReferencePoints.length === 0) {
+        return;
+      }
+
+      junctions.push({
+        edgeId: plan.edgeId,
+        nextEdgeId: nextPlan.edgeId,
+        node,
+        headingChangeDegrees,
+        centerlineKinkDegrees: sharpestVertexNear([edge.points, nextEdge.points], node),
+        minSpeedShare: Math.min(...nearSamples.map((sample) => sample.speedMps)) / speedLimitMps,
+        maxCurvature: Math.max(...nearPoints.map((point) => Math.abs(point.curvature))),
+        referenceSpeedShare: plannedMinSpeed(referencePath, nearReferencePoints) / speedLimitMps,
+        referenceCurvature: Math.max(...nearReferencePoints.map((point) => Math.abs(point.curvature))),
+      });
+    });
+  }
+
+  return junctions;
 }
