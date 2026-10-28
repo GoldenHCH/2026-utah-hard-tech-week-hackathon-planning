@@ -301,7 +301,7 @@ function checkLaneDiscipline(world: World): void {
   record(
     'Left turns start from the leftmost lane',
     leftTotal > 0 && leftCorrect === leftTotal,
-    `${leftCorrect}/${leftTotal} turns (${shortEdgeTurns} turns across both rows judged from a whole short edge)`,
+    `${leftCorrect}/${leftTotal} turns (${shortEdgeTurns} turns on edges inside a junction judged from the plan)`,
   );
   const junctions = rides.flatMap((ride) => ride.junctions);
   const cleanJunctions = junctions.filter(isCleanOnReference);
