@@ -1,5 +1,5 @@
 import { pointAlongPolyline, polylineLength, projectOntoPolyline } from '../src/autonomy/geometry';
-import { laneChangeWindows, laneDividerOffsets } from '../src/autonomy/lanes';
+import { laneChangeWindows, laneDividerOffsets, travelLaneOffsets } from '../src/autonomy/lanes';
 import { defaultPathBuildOptions } from '../src/autonomy/path';
 import { buildSpeedProfile } from '../src/autonomy/speed';
 import type { IDrivablePath, IEdgeLanePlan, ILanePath, IPathPoint, IPoint, IRoadEdge, IRoadGraph } from '../src/autonomy/types';
@@ -19,6 +19,8 @@ export interface ILaneAudit {
   rightTurns: ITurnLaneTally;
   leftTurns: ITurnLaneTally;
   unassignedMeters: number;
+  unsampledTurns: string[];
+  clearanceViolations: string[];
 }
 
 interface IEdgeMeasure {
@@ -35,6 +37,7 @@ export const dividerProximityMeters = 0.3;
 export const dividerAllowanceMeters = 6;
 
 const turnApproachMeters = 8;
+const junctionClearanceMeters = 7;
 const straightJunctionMeters = 3;
 const junctionMarginMeters = 2;
 const windowMarginMeters = 1;
@@ -74,6 +77,10 @@ function junctionZoneMeters(plan: IEdgeLanePlan, neighbour: IEdgeLanePlan | unde
   );
 }
 
+function isJunctionTurn(turn: string | undefined): boolean {
+  return turn === 'left' || turn === 'right' || turn === 'u-turn';
+}
+
 function nearestIndex(offsets: number[], target: number): number {
   let best = 0;
 
@@ -90,6 +97,7 @@ export function auditLaneDiscipline(graph: IRoadGraph, plans: IEdgeLanePlan[], p
   const edgesById = new Map(graph.edges.map((edge) => [edge.id, edge]));
   const dividerMetersByPlan = plans.map(() => 0);
   const turnSamplesByPlan: ITurnSample[][] = plans.map(() => []);
+  const edgeSamplesByPlan: ITurnSample[][] = plans.map(() => []);
   const audit: ILaneAudit = {
     evaluatedMeters: 0,
     maxCenterDeviationMeters: 0,
@@ -99,6 +107,8 @@ export function auditLaneDiscipline(graph: IRoadGraph, plans: IEdgeLanePlan[], p
     rightTurns: { correct: 0, total: 0, misses: [] },
     leftTurns: { correct: 0, total: 0, misses: [] },
     unassignedMeters: 0,
+    unsampledTurns: [],
+    clearanceViolations: [],
   };
   let planIndex = 0;
 
@@ -154,6 +164,8 @@ export function auditLaneDiscipline(graph: IRoadGraph, plans: IEdgeLanePlan[], p
     const isTurnApproach =
       distance > plan.toDistanceMeters - endZone - turnApproachMeters && distance <= plan.toDistanceMeters - endZone;
 
+    edgeSamplesByPlan[planIndex]?.push({ lateralMeters: lateral });
+
     if (isTurnApproach && !isChangingLanes && (plan.turn === 'left' || plan.turn === 'right')) {
       turnSamplesByPlan[planIndex]?.push({ lateralMeters: lateral });
     }
@@ -162,7 +174,7 @@ export function auditLaneDiscipline(graph: IRoadGraph, plans: IEdgeLanePlan[], p
       return;
     }
 
-    const centerDeviation = Math.min(...plan.laneOffsetsMeters.map((offset) => Math.abs(lateral - offset)));
+    const centerDeviation = Math.min(...travelLaneOffsets(edge).map((offset) => Math.abs(lateral - offset)));
     const nearDivider = laneDividerOffsets(edge).some((divider) => Math.abs(lateral - divider) < dividerProximityMeters);
     audit.evaluatedMeters += stepMeters;
     audit.maxCenterDeviationMeters = Math.max(audit.maxCenterDeviationMeters, centerDeviation);
@@ -180,16 +192,45 @@ export function auditLaneDiscipline(graph: IRoadGraph, plans: IEdgeLanePlan[], p
   audit.worstDividerMetersOnEdge = Math.max(0, ...dividerMetersByPlan);
 
   plans.forEach((plan, index) => {
-    const samples = turnSamplesByPlan[index] ?? [];
+    const approachSamples = turnSamplesByPlan[index] ?? [];
+    const samples = approachSamples.length > 0 ? approachSamples : (edgeSamplesByPlan[index] ?? []);
+    const edge = edgesById.get(plan.edgeId);
+    const arrivesByTurn = isJunctionTurn(plans[index - 1]?.turn);
+    const leavesByTurn = isJunctionTurn(plan.turn);
 
-    if ((plan.turn !== 'left' && plan.turn !== 'right') || samples.length === 0) {
+    laneChangeWindows(plan).forEach((window) => {
+      const tooEarly = arrivesByTurn && window.fromDistanceMeters < plan.fromDistanceMeters + junctionClearanceMeters - 1e-6;
+      const tooLate = leavesByTurn && window.toDistanceMeters > plan.toDistanceMeters - junctionClearanceMeters + 1e-6;
+
+      if (tooEarly || tooLate) {
+        audit.clearanceViolations.push(
+          `edge ${plan.edgeId} changes lanes ${window.fromDistanceMeters.toFixed(1)}-${window.toDistanceMeters.toFixed(1)} m of ${plan.fromDistanceMeters.toFixed(1)}-${plan.toDistanceMeters.toFixed(1)} m`,
+        );
+      }
+    });
+
+    if ((plan.turn !== 'left' && plan.turn !== 'right') || !edge) {
       return;
     }
 
-    const meanLateral = samples.reduce((sum, sample) => sum + sample.lateralMeters, 0) / samples.length;
-    const laneIndex = nearestIndex(plan.laneOffsetsMeters, meanLateral);
-    const expectedIndex = plan.turn === 'right' ? plan.laneOffsetsMeters.length - 1 : 0;
     const tally = plan.turn === 'right' ? audit.rightTurns : audit.leftTurns;
+
+    if (samples.length === 0) {
+      tally.total += 1;
+      tally.misses.push(`edge ${plan.edgeId} ${plan.turn} has no car samples`);
+      audit.unsampledTurns.push(`edge ${plan.edgeId} ${plan.turn}, ${(plan.toDistanceMeters - plan.fromDistanceMeters).toFixed(0)} m`);
+
+      return;
+    }
+
+    if (approachSamples.length === 0) {
+      audit.unsampledTurns.push(`edge ${plan.edgeId} ${plan.turn}, ${(plan.toDistanceMeters - plan.fromDistanceMeters).toFixed(0)} m, judged from the whole edge`);
+    }
+
+    const renderedLanes = travelLaneOffsets(edge);
+    const meanLateral = samples.reduce((sum, sample) => sum + sample.lateralMeters, 0) / samples.length;
+    const laneIndex = nearestIndex(renderedLanes, meanLateral);
+    const expectedIndex = plan.turn === 'right' ? renderedLanes.length - 1 : 0;
     tally.total += 1;
 
     if (laneIndex === expectedIndex) {
@@ -198,7 +239,7 @@ export function auditLaneDiscipline(graph: IRoadGraph, plans: IEdgeLanePlan[], p
       return;
     }
 
-    tally.misses.push(`edge ${plan.edgeId} ${plan.turn} from lane ${laneIndex + 1}/${plan.laneOffsetsMeters.length} at ${meanLateral.toFixed(2)} m`);
+    tally.misses.push(`edge ${plan.edgeId} ${plan.turn} from lane ${laneIndex + 1}/${renderedLanes.length} at ${meanLateral.toFixed(2)} m`);
   });
 
   return audit;
@@ -219,7 +260,8 @@ export function laneAuditPassed(audit: ILaneAudit): boolean {
     audit.offCenterMeters === 0 &&
     audit.worstDividerMetersOnEdge <= dividerAllowanceMeters &&
     audit.rightTurns.misses.length === 0 &&
-    audit.leftTurns.misses.length === 0
+    audit.leftTurns.misses.length === 0 &&
+    audit.clearanceViolations.length === 0
   );
 }
 

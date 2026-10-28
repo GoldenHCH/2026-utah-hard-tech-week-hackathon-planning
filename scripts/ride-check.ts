@@ -245,6 +245,8 @@ function driveLaneRide(world: World, label: string, pickup: IRoadLocation | null
     .filter(isCleanOnReference)
     .forEach((junction) => console.log(`    jog: ${describeJunction(junction)}`));
   [...audit.rightTurns.misses, ...audit.leftTurns.misses].forEach((miss) => console.log(`    miss: ${miss}`));
+  audit.unsampledTurns.forEach((turn) => console.log(`    unsampled turn: ${turn}`));
+  audit.clearanceViolations.forEach((violation) => console.log(`    lane change near a junction: ${violation}`));
 
   return {
     label,
@@ -287,8 +289,19 @@ function checkLaneDiscipline(world: World): void {
     worstDivider <= dividerAllowanceMeters,
     `${dividerTotal.toFixed(1)} m within 0.3 m of a divider in total, worst edge ${worstDivider.toFixed(1)} m (limit ${dividerAllowanceMeters} m)`,
   );
+  const clearanceViolations = rides.flatMap((ride) => ride.audit.clearanceViolations);
+  const shortEdgeTurns = rides.reduce((sum, ride) => sum + ride.audit.unsampledTurns.length, 0);
+  record(
+    'Lane changes stay out of junctions',
+    clearanceViolations.length === 0,
+    `${clearanceViolations.length} lane changes within 7 m of a turning junction${clearanceViolations[0] ? ` (first: ${clearanceViolations[0]})` : ''}`,
+  );
   record('Right turns start from the rightmost lane', rightTotal > 0 && rightCorrect === rightTotal, `${rightCorrect}/${rightTotal} turns`);
-  record('Left turns start from the leftmost lane', leftTotal > 0 && leftCorrect === leftTotal, `${leftCorrect}/${leftTotal} turns`);
+  record(
+    'Left turns start from the leftmost lane',
+    leftTotal > 0 && leftCorrect === leftTotal,
+    `${leftCorrect}/${leftTotal} turns (${shortEdgeTurns} turns across both rows judged from a whole short edge)`,
+  );
   const junctions = rides.flatMap((ride) => ride.junctions);
   const cleanJunctions = junctions.filter(isCleanOnReference);
   const kinkedJunctions = junctions.filter((junction) => !isCleanOnReference(junction));

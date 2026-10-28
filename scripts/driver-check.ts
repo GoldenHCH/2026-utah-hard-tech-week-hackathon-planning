@@ -783,8 +783,9 @@ function main(): void {
             (boundary, index) => index > 0 && Math.abs(center - ((boundaries[index - 1] ?? 0) + boundary) / 2) < 1e-9,
           );
           const isRightOfCenter = isOneWay || center > 0;
+          const isSharedLaneRightHalf = !isOneWay && lanes === 1 && Math.abs(center - width / 4) < 1e-9;
 
-          if (!(between || lanes === 1) || !isRightOfCenter) {
+          if (!(between || isSharedLaneRightHalf) || !isRightOfCenter) {
             mismatches.push(`${lanes}${isOneWay ? '1w' : '2w'} @ ${center}`);
           }
         });
@@ -798,7 +799,7 @@ function main(): void {
     record(
       'Lane centers match the rendered dividers',
       mismatches.length === 0,
-      `${laneCount} travel lanes over 1-7 lane one-way and two-way roads | ${mismatches.length === 0 ? 'all midway between dividers, two-way lanes right of center' : mismatches.join(', ')}`,
+      `${laneCount} travel lanes over 1-7 lane one-way and two-way roads | ${mismatches.length === 0 ? 'all midway between dividers, two-way lanes right of center, one-lane two-way at W/4' : mismatches.join(', ')}`,
     );
   });
 
