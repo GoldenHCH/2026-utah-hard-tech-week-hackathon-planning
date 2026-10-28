@@ -38,6 +38,7 @@ const tieBreakMeters = 1e-3;
 const shortEdgeMeters = 2 * minimumLaneChangeMeters;
 const laneMergeMeters = 2.5;
 const uTurnConnectorMeters = 25;
+const uTurnMinimumRadiusMeters = 4.5;
 const straightTransitionMeters = 50;
 const stepMergeMeters = 60;
 const turnClearanceMeters = 15;
@@ -130,12 +131,15 @@ function planLanePass(
     const turn = turns[edgeIndex] ?? 'end';
     const arrivalTurn = turns[edgeIndex - 1];
     const connectorSpan = spans[edgeIndex - 1];
-    const swingsWide =
+    const connectorLength = connectorSpan ? connectorSpan.toDistance - connectorSpan.fromDistance : Number.POSITIVE_INFINITY;
+    const firstTurnExit = plans[edgeIndex - 2]?.keyframes.at(-1)?.offsetMeters;
+    const entryOffset =
       (arrivalTurn === 'left' || arrivalTurn === 'right') &&
       turns[edgeIndex - 2] === arrivalTurn &&
-      connectorSpan !== undefined &&
-      connectorSpan.toDistance - connectorSpan.fromDistance < uTurnConnectorMeters;
-    const entryOffset = entryLaneOffset(swingsWide ? outerTurn(arrivalTurn) : arrivalTurn, laneOffsets, previousExitOffset);
+      connectorLength < uTurnConnectorMeters &&
+      firstTurnExit !== undefined
+        ? doubleTurnEntryOffset(arrivalTurn, laneOffsets, connectorLength, firstTurnExit)
+        : entryLaneOffset(arrivalTurn, laneOffsets, previousExitOffset);
     const exitTarget = exitTargets[edgeIndex] ?? null;
     const cruiseOffset = nearestOffset(
       laneOffsets,
@@ -476,8 +480,14 @@ function planExitTargets(laneSets: number[][], turns: LaneTurn[], spanLengths: n
   return targets;
 }
 
-function outerTurn(turn: LaneTurn): LaneTurn {
-  return turn === 'left' ? 'right' : 'left';
+function doubleTurnEntryOffset(turn: 'left' | 'right', laneOffsets: number[], connectorLength: number, firstTurnExit: number): number {
+  const fromMatchingLane = turn === 'left' ? laneOffsets : [...laneOffsets].reverse();
+  const inward = (offset: number): number => (turn === 'left' ? -offset : offset);
+  const roomyLane = fromMatchingLane.find(
+    (offset) => (connectorLength - inward(firstTurnExit) - inward(offset)) / 2 >= uTurnMinimumRadiusMeters,
+  );
+
+  return roomyLane ?? fromMatchingLane[fromMatchingLane.length - 1] ?? 0;
 }
 
 function entryLaneOffset(arrivalTurn: LaneTurn | undefined, laneOffsets: number[], previousExitOffset: number): number {

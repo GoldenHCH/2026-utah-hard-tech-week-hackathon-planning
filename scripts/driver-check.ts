@@ -829,6 +829,31 @@ function main(): void {
     );
   });
 
+  safely('Double left through a 20 m connector keeps the leftmost lane', () => {
+    const connectorEdges: IRoadEdge[] = [
+      { ...makeEdge('D-east', 'd0', 'd1', [{ x: 0, y: 0 }, { x: 200, y: 0 }], true), lanes: 4, width: 14 },
+      { ...makeEdge('D-north', 'd1', 'd2', [{ x: 200, y: 0 }, { x: 200, y: 20 }], true), lanes: 2, width: 7 },
+      { ...makeEdge('D-west', 'd2', 'd3', [{ x: 200, y: 20 }, { x: 0, y: 20 }], true), lanes: 4, width: 14 },
+    ];
+    const lanePath = buildLanePath(graphFromEdges(connectorEdges), ['D-east', 'D-north', 'D-west'], {
+      startDistanceMeters: 20,
+      endDistanceMeters: 180,
+    });
+    const receivingPlan = lanePath.lanePlans[2];
+    const entryOffset = receivingPlan?.keyframes[0]?.offsetMeters ?? Number.NaN;
+    const leftmostOffset = receivingPlan?.laneOffsetsMeters[0] ?? Number.NaN;
+    const result = drivePath(lanePath.path, checkDt);
+    record(
+      'Double left through a 20 m connector keeps the leftmost lane',
+      lanePath.strategy === 'turn-lanes' &&
+        Math.abs(entryOffset - leftmostOffset) < 1e-6 &&
+        result.maxCrossTrackMeters < 1 &&
+        result.finalDistanceMeters <= 2,
+      `${lanePath.strategy} | enters the 4-lane road at ${entryOffset.toFixed(2)} m (leftmost ${leftmostOffset.toFixed(2)} m) | ` +
+        `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | stop ${result.finalDistanceMeters.toFixed(2)} m from end`,
+    );
+  });
+
   const nameWidth = Math.max(...rows.map((row) => row.name.length), 5);
   console.log(`\n${'Check'.padEnd(nameWidth)}  Result  Details`);
   console.log(`${'-'.repeat(nameWidth)}  ------  ${'-'.repeat(60)}`);
