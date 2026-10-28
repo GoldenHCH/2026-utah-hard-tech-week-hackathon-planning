@@ -35,7 +35,10 @@ function sampleSpeedCaps(path: IDrivablePath, parameters: ISpeedProfileParameter
       const curvature = Math.abs(start.curvature) + (Math.abs(end.curvature) - Math.abs(start.curvature)) * fraction;
       samples.push({
         distanceMeters: start.distanceAlongPath + spanMeters * fraction,
-        speedCapMps: capFor(curvature, start.speedLimitMps),
+        speedCapMps: Math.min(
+          capFor(curvature, start.speedLimitMps),
+          start.isTighterThanVehicle || end.isTighterThanVehicle ? parameters.tightCornerSpeedMps : Number.POSITIVE_INFINITY,
+        ),
       });
     }
   }

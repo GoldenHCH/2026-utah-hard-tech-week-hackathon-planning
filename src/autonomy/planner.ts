@@ -21,7 +21,7 @@ export interface IGraphIndex {
   nodesById: Map<string, IRoadNode>;
   edgesById: Map<string, IRoadEdge>;
   outgoingByNodeId: Map<string, IRoadEdge[]>;
-  reverseTwinByEdgeId: Map<string, string>;
+  reverseTwinsByEdgeId: Map<string, Set<string>>;
   maxSpeedLimitMps: number;
 }
 
@@ -53,19 +53,19 @@ export function indexGraph(graph: IRoadGraph): IGraphIndex {
     maxSpeedLimitMps = Math.max(maxSpeedLimitMps, edge.speedLimitMps);
   }
 
-  const reverseTwinByEdgeId = new Map<string, string>();
+  const reverseTwinsByEdgeId = new Map<string, Set<string>>();
 
   for (const edge of graph.edges) {
-    const twin = (outgoingByNodeId.get(edge.to) ?? []).find(
+    const twins = (outgoingByNodeId.get(edge.to) ?? []).filter(
       (candidate) => candidate.to === edge.from && retracesEdge(edge, candidate),
     );
 
-    if (twin) {
-      reverseTwinByEdgeId.set(edge.id, twin.id);
+    if (twins.length > 0) {
+      reverseTwinsByEdgeId.set(edge.id, new Set(twins.map((twin) => twin.id)));
     }
   }
 
-  const index = { nodesById, edgesById, outgoingByNodeId, reverseTwinByEdgeId, maxSpeedLimitMps };
+  const index = { nodesById, edgesById, outgoingByNodeId, reverseTwinsByEdgeId, maxSpeedLimitMps };
   graphIndexCache.set(graph, index);
 
   return index;
@@ -97,7 +97,7 @@ function isUTurn(index: IGraphIndex, arrivalEdge: IRoadEdge | undefined, departu
     return false;
   }
 
-  return index.reverseTwinByEdgeId.get(arrivalEdge.id) === departureEdge.id;
+  return index.reverseTwinsByEdgeId.get(arrivalEdge.id)?.has(departureEdge.id) ?? false;
 }
 
 function popCheapest(openEntries: ISearchEntry[]): ISearchEntry | undefined {

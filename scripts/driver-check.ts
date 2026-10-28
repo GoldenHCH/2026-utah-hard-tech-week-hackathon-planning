@@ -243,6 +243,26 @@ function graphFromEdges(edges: IRoadEdge[]): IRoadGraph {
   return { nodes: [...nodes.values()], edges };
 }
 
+function maxSampleHeadingChange(path: IDrivablePath): number {
+  let worst = 0;
+
+  for (let i = 2; i < path.points.length; i++) {
+    const before = path.points[i - 2];
+    const middle = path.points[i - 1];
+    const after = path.points[i];
+
+    if (!before || !middle || !after) {
+      continue;
+    }
+
+    const incomingHeading = Math.atan2(middle.y - before.y, middle.x - before.x);
+    const outgoingHeading = Math.atan2(after.y - middle.y, after.x - middle.x);
+    worst = Math.max(worst, Math.abs(Math.atan2(Math.sin(outgoingHeading - incomingHeading), Math.cos(outgoingHeading - incomingHeading))));
+  }
+
+  return worst;
+}
+
 function minimumPathRadius(path: IDrivablePath): number {
   const maxCurvature = Math.max(...path.points.map((point) => Math.abs(point.curvature)));
 
@@ -367,7 +387,7 @@ function formatClock(seconds: number): string {
 }
 
 function statesMatch(actual: RideState[], expected: RideState[]): boolean {
-  return actual.length === expected.length && actual.every((state, i) => state === expected[i]);
+  return actual.length === expected.length && actual.every((state, stateIndex) => state === expected[stateIndex]);
 }
 
 function main(): void {
@@ -531,7 +551,12 @@ function main(): void {
     );
   });
 
-  const runDeclineCase = (label: string, windowClosesAtSeconds: number, returnBufferSeconds: number, expectedReason: RegExp): void => {
+  const runDeclineCase = (
+    label: string,
+    windowClosesAtSeconds: number,
+    returnBufferSeconds: number,
+    expectedReasonFor: (predictedReturnAtSeconds: number) => string | null,
+  ): void => {
     safely(label, () => {
       const shortWindowDriver = new RideDriver({
         graph,
@@ -554,7 +579,8 @@ function main(): void {
       record(
         label,
         !decision.accepted &&
-          expectedReason.test(decision.reason) &&
+          decision.predictedReturnAtSeconds !== null &&
+          decision.reason === expectedReasonFor(decision.predictedReturnAtSeconds) &&
           stayedHome &&
           statesMatch(states, ['OWNER_WINDOW_OPEN', 'RIDE_REQUESTED', 'DECLINED', 'RETURNING_TO_OWNER', 'PARKED_AT_OWNER']),
         `"${decision.reason}" (predicted return ${(decision.predictedReturnAtSeconds ?? Number.NaN).toFixed(0)} s, window closes ${windowClosesAtSeconds} s, ` +
@@ -563,8 +589,12 @@ function main(): void {
     });
   };
 
-  runDeclineCase('Late request declined', 300, 120, /^would return \d+ min late$/);
-  runDeclineCase('Buffer-cutting request declined', 600, 300, /^would cut into the 5 min return buffer by \d+ min$/);
+  runDeclineCase('Late request declined', 300, 120, (predicted) =>
+    predicted > 300 ? `would return ${Math.ceil((predicted - 300) / 60)} min late` : null,
+  );
+  runDeclineCase('Buffer-cutting request declined', 600, 300, (predicted) =>
+    predicted <= 600 ? `would cut into the 5 min return buffer by ${Math.ceil((predicted - (600 - 300)) / 60)} min` : null,
+  );
 
   safely('Backtracking point stays in lane', () => {
     const polylines: IPoint[][] = [
@@ -575,16 +605,19 @@ function main(): void {
     const results = polylines.map((points) => {
       const edge = makeEdge('backtrack', 'b0', 'b1', points, false);
       const path = buildDrivablePath(graphFromEdges([edge]), [edge.id]);
-      const worst = Math.max(...path.points.map((point) => distanceToPolyline(points, point)));
+      const worst = path.points.length > 1 ? Math.max(...path.points.map((point) => distanceToPolyline(points, point))) : Number.NaN;
       const maxX = Math.max(...path.points.map((point) => point.x));
 
-      return { worst, maxX };
+      return { worst, maxX, pointCount: path.points.length };
     });
     record(
       'Backtracking point stays in lane',
-      results.every((result) => result.worst <= allowedMeters),
+      results.every((result) => result.pointCount > 1 && result.worst <= allowedMeters),
       results
-        .map((result, caseIndex) => `case ${caseIndex + 1}: max ${result.worst.toFixed(3)} m from centerline (limit ${allowedMeters.toFixed(2)}), max x ${result.maxX.toFixed(2)}`)
+        .map(
+          (result, caseIndex) =>
+            `case ${caseIndex + 1}: ${result.pointCount} samples, max ${result.worst.toFixed(3)} m from centerline (limit ${allowedMeters.toFixed(2)}), max x ${result.maxX.toFixed(2)}`,
+        )
         .join('; '),
     );
   });
@@ -638,8 +671,8 @@ function main(): void {
   safely('Two-point 20 m path from rest', () => {
     const path: IDrivablePath = {
       points: [
-        { x: 0, y: 0, heading: 0, curvature: 0, distanceAlongPath: 0, speedLimitMps },
-        { x: 20, y: 0, heading: 0, curvature: 0, distanceAlongPath: 20, speedLimitMps },
+        { x: 0, y: 0, heading: 0, curvature: 0, distanceAlongPath: 0, speedLimitMps, isTighterThanVehicle: false },
+        { x: 20, y: 0, heading: 0, curvature: 0, distanceAlongPath: 20, speedLimitMps, isTighterThanVehicle: false },
       ],
       totalLengthMeters: 20,
     };
@@ -669,6 +702,60 @@ function main(): void {
       result.meanCrossTrackMeters < 0.5 && deviation < 0.5 && result.finalDistanceMeters <= 2,
       `path min radius ${minimumPathRadius(path).toFixed(1)} m, max ${deviation.toFixed(3)} m off the true arc | ` +
         `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | stop ${result.finalDistanceMeters.toFixed(2)} m from end`,
+    );
+  });
+
+  safely('Adjacent fillets on a 6 m segment', () => {
+    const points: IPoint[] = [{ x: -20, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 6 }, { x: 20, y: 6 }];
+    const edge = makeEdge('jog', 'j0', 'j1', points, true);
+    const path = buildDrivablePath(graphFromEdges([edge]), [edge.id]);
+    const radius = minimumPathRadius(path);
+    const worstTurnDegrees = (maxSampleHeadingChange(path) * 180) / Math.PI;
+    const tightSamples = path.points.filter((point) => point.isTighterThanVehicle).length;
+    const result = drivePath(path, checkDt);
+    record(
+      'Adjacent fillets on a 6 m segment',
+      path.points.length > 1 &&
+        radius >= 2 &&
+        worstTurnDegrees < 90 &&
+        result.finalDistanceMeters <= 2 &&
+        result.finalSpeedMps < 0.2 &&
+        result.maxCrossTrackMeters < 0.5,
+      `min radius ${radius.toFixed(2)} m (${tightSamples} samples marked tighter than vehicle), worst sample turn ${worstTurnDegrees.toFixed(1)} deg | ` +
+        `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | ` +
+        `done ${result.completionSeconds.toFixed(1)} s | stop ${result.finalDistanceMeters.toFixed(2)} m from end at ${result.finalSpeedMps.toFixed(2)} m/s`,
+    );
+  });
+
+  safely('Shallow 1 degree bend over 300 m', () => {
+    const bendRadians = Math.PI / 180;
+    const points: IPoint[] = [
+      { x: 0, y: 0 },
+      { x: 300, y: 0 },
+      { x: 300 + 300 * Math.cos(bendRadians), y: 300 * Math.sin(bendRadians) },
+    ];
+    const edge = makeEdge('shallow', 's0', 's1', points, true);
+    const path = buildDrivablePath(graphFromEdges([edge]), [edge.id]);
+    const deviation = path.points.length > 1 ? Math.max(...path.points.map((point) => distanceToPolyline(points, point))) : Number.NaN;
+    record(
+      'Shallow 1 degree bend over 300 m',
+      path.points.length > 1 && deviation < 0.3,
+      `${path.points.length} samples, max ${deviation.toFixed(3)} m from centerline (a straight chord would be ${(300 * Math.sin(bendRadians / 2)).toFixed(3)} m)`,
+    );
+  });
+
+  safely('Reverse-twin set rejects both twins', () => {
+    const outbound = makeEdge('A->B', 'A', 'B', [{ x: 0, y: 0 }, { x: 100, y: 0 }], false);
+    const firstTwin = makeEdge('B->A#1', 'B', 'A', [{ x: 100, y: 0 }, { x: 0, y: 0 }], false);
+    const secondTwin = makeEdge('B->A#2', 'B', 'A', [{ x: 100, y: 0 }, { x: 50, y: 0.2 }, { x: 0, y: 0 }], false);
+    const twinGraph = graphFromEdges([outbound, firstTwin, secondTwin]);
+    const route = planRoute(twinGraph, 'B', 'A', { arrivalEdgeId: outbound.id });
+    const fromRest = planRoute(twinGraph, 'B', 'A');
+    record(
+      'Reverse-twin set rejects both twins',
+      route.kind === 'unreachable' && fromRest.kind === 'found',
+      `after A->B: ${route.kind === 'unreachable' ? route.reason : `found ${route.edgeIds.join(',')}`}; ` +
+        `from rest at B: ${fromRest.kind === 'found' ? fromRest.edgeIds.join(',') : fromRest.reason}`,
     );
   });
 

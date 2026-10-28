@@ -125,6 +125,24 @@ function choosePursuitTarget(
   };
 }
 
+function isTightCornerAhead(path: IDrivablePath, nearestIndex: number, windowMeters: number): boolean {
+  const windowEnd = (path.points[nearestIndex]?.distanceAlongPath ?? 0) + windowMeters;
+
+  for (let pointIndex = nearestIndex; pointIndex < path.points.length; pointIndex++) {
+    const point = path.points[pointIndex];
+
+    if (!point || point.distanceAlongPath > windowEnd) {
+      return false;
+    }
+
+    if (point.isTighterThanVehicle) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function computeControl(
   vehicle: IVehicleState,
   path: IDrivablePath,
@@ -148,12 +166,11 @@ export function computeControl(
 
   const projection = projectOntoPath(path, vehicle, tracking.nearestIndex);
   const remainingDistanceMeters = path.totalLengthMeters - projection.distanceAlongPathMeters;
-  const lookaheadMeters = clamp(
-    parameters.lookaheadGainSeconds * vehicle.speed,
-    parameters.minLookaheadMeters,
-    parameters.maxLookaheadMeters,
-  );
-  const target = choosePursuitTarget(path, vehicle, projection, lookaheadMeters, parameters.minLookaheadMeters);
+  const minLookaheadMeters = isTightCornerAhead(path, projection.nearestIndex, parameters.minLookaheadMeters)
+    ? parameters.tightCornerLookaheadMeters
+    : parameters.minLookaheadMeters;
+  const lookaheadMeters = clamp(parameters.lookaheadGainSeconds * vehicle.speed, minLookaheadMeters, parameters.maxLookaheadMeters);
+  const target = choosePursuitTarget(path, vehicle, projection, lookaheadMeters, minLookaheadMeters);
   const targetDistance = Math.max(Math.hypot(target.x - vehicle.x, target.y - vehicle.y), 1e-3);
   const bearingError = wrapAngle(Math.atan2(target.y - vehicle.y, target.x - vehicle.x) - vehicle.heading);
   const steeringAngle = Math.atan2(2 * vehicleParameters.wheelbaseMeters * Math.sin(bearingError), targetDistance);

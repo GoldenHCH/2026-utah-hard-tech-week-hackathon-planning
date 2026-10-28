@@ -74,6 +74,7 @@ export interface IPathPoint {
   curvature: number;
   distanceAlongPath: number;
   speedLimitMps: number;
+  isTighterThanVehicle: boolean;
 }
 
 export interface IDrivablePath {
@@ -100,6 +101,7 @@ export interface ISpeedProfileParameters {
   maxLateralAccelerationMps2: number;
   comfortableAccelerationMps2: number;
   comfortableDecelerationMps2: number;
+  tightCornerSpeedMps: number;
   maxSpeedMps: number;
 }
 
@@ -107,12 +109,14 @@ export const defaultSpeedProfileParameters: ISpeedProfileParameters = {
   maxLateralAccelerationMps2: 2.5,
   comfortableAccelerationMps2: 1.5,
   comfortableDecelerationMps2: 2,
+  tightCornerSpeedMps: 1.5,
   maxSpeedMps: defaultVehicleParameters.maxSpeed,
 };
 
 export interface IControllerParameters {
   lookaheadGainSeconds: number;
   minLookaheadMeters: number;
+  tightCornerLookaheadMeters: number;
   maxLookaheadMeters: number;
   speedGainPerSecond: number;
   hardStopDistanceMeters: number;
@@ -121,6 +125,7 @@ export interface IControllerParameters {
 export const defaultControllerParameters: IControllerParameters = {
   lookaheadGainSeconds: 0.5,
   minLookaheadMeters: 3,
+  tightCornerLookaheadMeters: 2.5,
   maxLookaheadMeters: 12,
   speedGainPerSecond: 1.5,
   hardStopDistanceMeters: 1,

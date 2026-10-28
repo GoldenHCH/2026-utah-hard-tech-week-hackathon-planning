@@ -24,6 +24,15 @@ interface IOffsetSegment {
   speedLimitMps: number;
 }
 
+interface ICornerPlan {
+  turnAngle: number;
+  halfTurnTangent: number;
+  incomingLength: number;
+  outgoingLength: number;
+  desiredTangentMeters: number;
+  tangentMeters: number;
+}
+
 interface IDenseVertex {
   x: number;
   y: number;
@@ -36,7 +45,7 @@ export const defaultPathBuildOptions: IPathBuildOptions = {
   laneOffsetMeters: 1.75,
   cornerRadiusMeters: 7,
   minTurnRadiusMeters: defaultVehicleParameters.wheelbaseMeters / Math.tan(defaultVehicleParameters.maxSteeringAngle),
-  maxFilletDeviationMeters: 0.5,
+  maxFilletDeviationMeters: 0.25,
   sampleSpacingMeters: 1,
 };
 
@@ -66,10 +75,10 @@ export function buildDrivablePath(
     return { points: [], totalLengthMeters: 0 };
   }
 
-  const corners = collapseCollinear(dropNearDuplicates(joinSegments(segments)));
+  const corners = collapseCollinear(dropNearDuplicates(joinSegments(segments)), options.maxFilletDeviationMeters);
   const dense = filletCorners(corners, options);
 
-  return resamplePath(dense, options.sampleSpacingMeters, Math.atan2(firstSegment.directionY, firstSegment.directionX));
+  return resamplePath(dense, options, Math.atan2(firstSegment.directionY, firstSegment.directionX));
 }
 
 export function buildTripPath(
@@ -293,7 +302,19 @@ function dropNearDuplicates(vertices: IDenseVertex[]): IDenseVertex[] {
   return kept;
 }
 
-function collapseCollinear(vertices: IDenseVertex[]): IDenseVertex[] {
+function distanceToChord(point: IPoint, chordStart: IPoint, chordEnd: IPoint): number {
+  const chordX = chordEnd.x - chordStart.x;
+  const chordY = chordEnd.y - chordStart.y;
+  const lengthSquared = chordX * chordX + chordY * chordY;
+  const fraction =
+    lengthSquared > 1e-12
+      ? clamp(((point.x - chordStart.x) * chordX + (point.y - chordStart.y) * chordY) / lengthSquared, 0, 1)
+      : 0;
+
+  return Math.hypot(point.x - chordStart.x - chordX * fraction, point.y - chordStart.y - chordY * fraction);
+}
+
+function collapseCollinear(vertices: IDenseVertex[], maxDeviationMeters: number): IDenseVertex[] {
   const first = vertices[0];
   const last = vertices[vertices.length - 1];
 
@@ -302,6 +323,7 @@ function collapseCollinear(vertices: IDenseVertex[]): IDenseVertex[] {
   }
 
   const kept: IDenseVertex[] = [{ ...first }];
+  let collapsedSinceKept: IDenseVertex[] = [];
 
   for (let i = 1; i < vertices.length - 1; i++) {
     const previous = kept[kept.length - 1];
@@ -312,12 +334,19 @@ function collapseCollinear(vertices: IDenseVertex[]): IDenseVertex[] {
       continue;
     }
 
-    if (Math.abs(turnAngleBetween(previous, corner, next)) < collinearTurnRadians) {
+    const isNearlyStraight = Math.abs(turnAngleBetween(previous, corner, next)) < collinearTurnRadians;
+    const chordStaysClose =
+      isNearlyStraight &&
+      [...collapsedSinceKept, corner].every((removed) => distanceToChord(removed, previous, next) <= maxDeviationMeters);
+
+    if (chordStaysClose) {
       previous.speedLimitMps = Math.min(previous.speedLimitMps, corner.speedLimitMps);
+      collapsedSinceKept.push(corner);
       continue;
     }
 
     kept.push({ ...corner });
+    collapsedSinceKept = [];
   }
 
   kept.push({ ...last });
@@ -325,26 +354,58 @@ function collapseCollinear(vertices: IDenseVertex[]): IDenseVertex[] {
   return kept;
 }
 
-function chooseTangentLength(
-  turnAngle: number,
-  incomingLength: number,
-  outgoingLength: number,
-  incomingAllowance: number,
-  outgoingAllowance: number,
-  options: IPathBuildOptions,
-): number {
-  const halfTurnTangent = Math.tan(Math.abs(turnAngle) / 2);
-  const fittingRadius = Math.min(incomingAllowance, outgoingAllowance) / halfTurnTangent;
-  const deviationPerMeterOfRadius = 1 / Math.cos(Math.abs(turnAngle) / 2) - 1;
-  const deviationLimitedRadius = options.maxFilletDeviationMeters / Math.max(deviationPerMeterOfRadius, 1e-9);
-  const desiredRadius = Math.max(options.cornerRadiusMeters, Math.min(deviationLimitedRadius, fittingRadius));
-  const tangentLength = Math.min(desiredRadius * halfTurnTangent, incomingAllowance, outgoingAllowance);
-
-  if (tangentLength / halfTurnTangent >= options.minTurnRadiusMeters) {
-    return tangentLength;
+function shareOfSegment(segmentLength: number, ownDemand: number, neighbourDemand: number): number {
+  if (ownDemand + neighbourDemand <= segmentLength) {
+    return ownDemand;
   }
 
-  return Math.min(options.minTurnRadiusMeters * halfTurnTangent, incomingLength, outgoingLength);
+  return (segmentLength * ownDemand) / (ownDemand + neighbourDemand);
+}
+
+function planCorners(corners: IDenseVertex[], options: IPathBuildOptions): (ICornerPlan | null)[] {
+  const plans: (ICornerPlan | null)[] = corners.map((corner, cornerIndex) => {
+    const previous = corners[cornerIndex - 1];
+    const next = corners[cornerIndex + 1];
+
+    if (!previous || !next) {
+      return null;
+    }
+
+    const incomingLength = Math.hypot(corner.x - previous.x, corner.y - previous.y);
+    const outgoingLength = Math.hypot(next.x - corner.x, next.y - corner.y);
+    const turnAngle = turnAngleBetween(previous, corner, next);
+
+    if (Math.abs(turnAngle) < 0.01 || Math.abs(turnAngle) > Math.PI - 0.05) {
+      return null;
+    }
+
+    const halfTurnTangent = Math.tan(Math.abs(turnAngle) / 2);
+    const deviationPerMeterOfRadius = 1 / Math.cos(Math.abs(turnAngle) / 2) - 1;
+    const deviationLimitedRadius = options.maxFilletDeviationMeters / Math.max(deviationPerMeterOfRadius, 1e-9);
+    const desiredTangentMeters = Math.max(options.cornerRadiusMeters, deviationLimitedRadius) * halfTurnTangent;
+
+    return { turnAngle, halfTurnTangent, incomingLength, outgoingLength, desiredTangentMeters, tangentMeters: 0 };
+  });
+
+  plans.forEach((plan, cornerIndex) => {
+    if (!plan) {
+      return;
+    }
+
+    const incomingBudget = shareOfSegment(
+      plan.incomingLength,
+      plan.desiredTangentMeters,
+      plans[cornerIndex - 1]?.desiredTangentMeters ?? 0,
+    );
+    const outgoingBudget = shareOfSegment(
+      plan.outgoingLength,
+      plan.desiredTangentMeters,
+      plans[cornerIndex + 1]?.desiredTangentMeters ?? 0,
+    );
+    plan.tangentMeters = Math.min(plan.desiredTangentMeters, incomingBudget, outgoingBudget);
+  });
+
+  return plans;
 }
 
 function filletCorners(corners: IDenseVertex[], options: IPathBuildOptions): IDenseVertex[] {
@@ -355,54 +416,37 @@ function filletCorners(corners: IDenseVertex[], options: IPathBuildOptions): IDe
     return corners;
   }
 
+  const plans = planCorners(corners, options);
   const dense: IDenseVertex[] = [first];
 
   for (let i = 1; i < corners.length - 1; i++) {
     const previous = corners[i - 1];
     const corner = corners[i];
-    const next = corners[i + 1];
+    const plan = plans[i];
 
-    if (!previous || !corner || !next) {
+    if (!previous || !corner) {
       continue;
     }
 
-    const incomingLength = Math.hypot(corner.x - previous.x, corner.y - previous.y);
-    const outgoingLength = Math.hypot(next.x - corner.x, next.y - corner.y);
-    const incomingX = (corner.x - previous.x) / incomingLength;
-    const incomingY = (corner.y - previous.y) / incomingLength;
-    const outgoingX = (next.x - corner.x) / outgoingLength;
-    const outgoingY = (next.y - corner.y) / outgoingLength;
-    const turnAngle = Math.atan2(
-      incomingX * outgoingY - incomingY * outgoingX,
-      incomingX * outgoingX + incomingY * outgoingY,
-    );
-
-    if (Math.abs(turnAngle) < 0.01 || Math.abs(turnAngle) > Math.PI - 0.05) {
+    if (!plan || plan.tangentMeters < 1e-3) {
       dense.push(corner);
       continue;
     }
 
-    const halfTurnTangent = Math.tan(Math.abs(turnAngle) / 2);
-    const tangentLength = chooseTangentLength(
-      turnAngle,
-      incomingLength,
-      outgoingLength,
-      i === 1 ? incomingLength : incomingLength / 2,
-      i === corners.length - 2 ? outgoingLength : outgoingLength / 2,
-      options,
-    );
-    const arcRadius = tangentLength / halfTurnTangent;
-    const turnSide = Math.sign(turnAngle);
-    const arcStartX = corner.x - incomingX * tangentLength;
-    const arcStartY = corner.y - incomingY * tangentLength;
+    const incomingX = (corner.x - previous.x) / plan.incomingLength;
+    const incomingY = (corner.y - previous.y) / plan.incomingLength;
+    const arcRadius = plan.tangentMeters / plan.halfTurnTangent;
+    const turnSide = Math.sign(plan.turnAngle);
+    const arcStartX = corner.x - incomingX * plan.tangentMeters;
+    const arcStartY = corner.y - incomingY * plan.tangentMeters;
     const centerX = arcStartX - incomingY * arcRadius * turnSide;
     const centerY = arcStartY + incomingX * arcRadius * turnSide;
     const startAngle = Math.atan2(arcStartY - centerY, arcStartX - centerX);
-    const stepCount = Math.max(2, Math.ceil((arcRadius * Math.abs(turnAngle)) / arcSampleMeters));
+    const stepCount = Math.max(2, Math.ceil((arcRadius * Math.abs(plan.turnAngle)) / arcSampleMeters));
     const arcSpeedLimit = Math.min(previous.speedLimitMps, corner.speedLimitMps);
 
     for (let step = 0; step <= stepCount; step++) {
-      const angle = startAngle + (turnAngle * step) / stepCount;
+      const angle = startAngle + (plan.turnAngle * step) / stepCount;
       dense.push({
         x: centerX + arcRadius * Math.cos(angle),
         y: centerY + arcRadius * Math.sin(angle),
@@ -416,7 +460,28 @@ function filletCorners(corners: IDenseVertex[], options: IPathBuildOptions): IDe
   return dense;
 }
 
-function resamplePath(dense: IDenseVertex[], spacingMeters: number, fallbackHeading: number): IDrivablePath {
+function dropReversingSamples(positions: IDenseVertex[]): IDenseVertex[] {
+  const forwardOnly: IDenseVertex[] = [];
+
+  for (const position of positions) {
+    const last = forwardOnly[forwardOnly.length - 1];
+    const beforeLast = forwardOnly[forwardOnly.length - 2];
+
+    if (last && Math.hypot(position.x - last.x, position.y - last.y) < 1e-6) {
+      continue;
+    }
+
+    if (last && beforeLast && Math.abs(turnAngleBetween(beforeLast, last, position)) >= Math.PI / 2) {
+      continue;
+    }
+
+    forwardOnly.push(position);
+  }
+
+  return forwardOnly;
+}
+
+function resamplePath(dense: IDenseVertex[], options: IPathBuildOptions, fallbackHeading: number): IDrivablePath {
   const cumulative: number[] = [0];
 
   for (let i = 1; i < dense.length; i++) {
@@ -426,13 +491,13 @@ function resamplePath(dense: IDenseVertex[], spacingMeters: number, fallbackHead
     cumulative.push(previous && current ? travelled + Math.hypot(current.x - previous.x, current.y - previous.y) : travelled);
   }
 
-  const totalLengthMeters = cumulative[cumulative.length - 1] ?? 0;
-  const sampleCount = Math.max(1, Math.round(totalLengthMeters / spacingMeters));
-  const positions: IDenseVertex[] = [];
+  const denseLengthMeters = cumulative[cumulative.length - 1] ?? 0;
+  const sampleCount = Math.max(1, Math.round(denseLengthMeters / options.sampleSpacingMeters));
+  const uniformPositions: IDenseVertex[] = [];
   let segmentIndex = 0;
 
   for (let sample = 0; sample <= sampleCount; sample++) {
-    const distance = (totalLengthMeters * sample) / sampleCount;
+    const distance = (denseLengthMeters * sample) / sampleCount;
 
     while (segmentIndex < dense.length - 2 && (cumulative[segmentIndex + 1] ?? 0) < distance) {
       segmentIndex++;
@@ -448,23 +513,33 @@ function resamplePath(dense: IDenseVertex[], spacingMeters: number, fallbackHead
     const segmentStartDistance = cumulative[segmentIndex] ?? 0;
     const segmentLength = (cumulative[segmentIndex + 1] ?? segmentStartDistance) - segmentStartDistance;
     const fraction = segmentLength > 1e-9 ? clamp((distance - segmentStartDistance) / segmentLength, 0, 1) : 0;
-    positions.push({
+    uniformPositions.push({
       x: start.x + (end.x - start.x) * fraction,
       y: start.y + (end.y - start.y) * fraction,
       speedLimitMps: start.speedLimitMps,
     });
   }
 
-  const points: IPathPoint[] = positions.map((position, pointIndex) => ({
-    x: position.x,
-    y: position.y,
-    heading: estimateHeading(positions, pointIndex, fallbackHeading),
-    curvature: estimateCurvature(positions, pointIndex),
-    distanceAlongPath: (totalLengthMeters * pointIndex) / sampleCount,
-    speedLimitMps: position.speedLimitMps,
-  }));
+  const positions = uniformPositions.length > 1 ? dropReversingSamples(uniformPositions) : uniformPositions;
+  const tightCurvature = 1 / options.minTurnRadiusMeters + 1e-3;
+  let distanceAlongPath = 0;
+  const points: IPathPoint[] = positions.map((position, pointIndex) => {
+    const previous = positions[pointIndex - 1];
+    distanceAlongPath += previous ? Math.hypot(position.x - previous.x, position.y - previous.y) : 0;
+    const curvature = estimateCurvature(positions, pointIndex);
 
-  return { points, totalLengthMeters };
+    return {
+      x: position.x,
+      y: position.y,
+      heading: estimateHeading(positions, pointIndex, fallbackHeading),
+      curvature,
+      distanceAlongPath,
+      speedLimitMps: position.speedLimitMps,
+      isTighterThanVehicle: Math.abs(curvature) > tightCurvature,
+    };
+  });
+
+  return { points, totalLengthMeters: distanceAlongPath };
 }
 
 function estimateHeading(positions: IDenseVertex[], pointIndex: number, fallbackHeading: number): number {
