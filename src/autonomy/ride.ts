@@ -265,13 +265,11 @@ export class RideDriver {
       legs.toOwnerSeconds;
 
     if (predictedReturnAtSeconds > latestSafeReturnAtSeconds) {
-      const minutesLate = Math.ceil((predictedReturnAtSeconds - latestSafeReturnAtSeconds) / 60);
-
       return {
         decision: {
           ...baseDecision,
           accepted: false,
-          reason: `would return ${minutesLate} min late`,
+          reason: this.describeLateReturn(predictedReturnAtSeconds, latestSafeReturnAtSeconds),
           predictedReturnAtSeconds,
           legs,
         },
@@ -291,6 +289,19 @@ export class RideDriver {
       },
       pickupLeg,
     };
+  }
+
+  private describeLateReturn(predictedReturnAtSeconds: number, latestSafeReturnAtSeconds: number): string {
+    const secondsPastClose = predictedReturnAtSeconds - this.config.windowClosesAtSeconds;
+
+    if (secondsPastClose > 0) {
+      return `would return ${Math.ceil(secondsPastClose / 60)} min late`;
+    }
+
+    const bufferMinutes = Math.round(this.config.returnBufferSeconds / 60);
+    const minutesIntoBuffer = Math.ceil((predictedReturnAtSeconds - latestSafeReturnAtSeconds) / 60);
+
+    return `would cut into the ${bufferMinutes} min return buffer by ${minutesIntoBuffer} min`;
   }
 
   private planLeg(from: IRoadLocation, to: IRoadLocation, startSpeedMps: number): IActiveLeg | string {

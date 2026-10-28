@@ -1,11 +1,11 @@
 import { computeControl } from '../src/autonomy/controller';
-import { buildDrivablePath } from '../src/autonomy/path';
-import { planRoute } from '../src/autonomy/planner';
+import { buildDrivablePath, defaultPathBuildOptions } from '../src/autonomy/path';
+import { planRoute, planTrip } from '../src/autonomy/planner';
 import { RideDriver } from '../src/autonomy/ride';
 import type { IRideRequest, RideState } from '../src/autonomy/ride';
 import { buildSpeedProfile, predictTravelTimeSeconds } from '../src/autonomy/speed';
 import { defaultVehicleParameters } from '../src/autonomy/types';
-import type { IPoint, IRoadEdge, IRoadGraph, IRoadNode, IVehicleState } from '../src/autonomy/types';
+import type { IDrivablePath, IPoint, IRoadEdge, IRoadGraph, IRoadNode, IVehicleState } from '../src/autonomy/types';
 import { stepVehicle } from '../src/autonomy/vehicle';
 
 interface ICheckRow {
@@ -191,8 +191,69 @@ function summarizeTurns(graph: IRoadGraph, edgeIds: string[]): ITurnSummary {
   return { turnCount, leftTurnCount, oneWayEdgeCount: edges.filter((edge) => edge.isOneWay).length };
 }
 
+function distanceToPolyline(points: IPoint[], position: IPoint): number {
+  let best = Number.POSITIVE_INFINITY;
+
+  for (let i = 1; i < points.length; i++) {
+    const start = points[i - 1];
+    const end = points[i];
+
+    if (!start || !end) {
+      continue;
+    }
+
+    const segmentX = end.x - start.x;
+    const segmentY = end.y - start.y;
+    const lengthSquared = segmentX * segmentX + segmentY * segmentY;
+    const fraction =
+      lengthSquared > 1e-12
+        ? Math.min(1, Math.max(0, ((position.x - start.x) * segmentX + (position.y - start.y) * segmentY) / lengthSquared))
+        : 0;
+    best = Math.min(best, Math.hypot(position.x - start.x - segmentX * fraction, position.y - start.y - segmentY * fraction));
+  }
+
+  return best;
+}
+
+function makeEdge(id: string, from: string, to: string, points: IPoint[], isOneWay: boolean): IRoadEdge {
+  let lengthMeters = 0;
+
+  for (let i = 1; i < points.length; i++) {
+    const start = points[i - 1];
+    const end = points[i];
+
+    if (start && end) {
+      lengthMeters += Math.hypot(end.x - start.x, end.y - start.y);
+    }
+  }
+
+  return { id, from, to, points, lengthMeters, speedLimitMps, name: id, isOneWay };
+}
+
+function graphFromEdges(edges: IRoadEdge[]): IRoadGraph {
+  const nodes = new Map<string, IRoadNode>();
+
+  for (const edge of edges) {
+    const first = edge.points[0] ?? { x: 0, y: 0 };
+    const last = edge.points[edge.points.length - 1] ?? first;
+    nodes.set(edge.from, { id: edge.from, x: first.x, y: first.y });
+    nodes.set(edge.to, { id: edge.to, x: last.x, y: last.y });
+  }
+
+  return { nodes: [...nodes.values()], edges };
+}
+
+function minimumPathRadius(path: IDrivablePath): number {
+  const maxCurvature = Math.max(...path.points.map((point) => Math.abs(point.curvature)));
+
+  return maxCurvature > 1e-9 ? 1 / maxCurvature : Number.POSITIVE_INFINITY;
+}
+
 function driveRoute(graph: IRoadGraph, edgeIds: string[], startDistance: number, endDistance: number, dt: number): IRouteDriveResult {
-  const path = buildDrivablePath(graph, edgeIds, { startDistanceMeters: startDistance, endDistanceMeters: endDistance });
+  return drivePath(buildDrivablePath(graph, edgeIds, { startDistanceMeters: startDistance, endDistanceMeters: endDistance }), dt);
+}
+
+function drivePath(path: IDrivablePath, dt: number): IRouteDriveResult {
   const profile = buildSpeedProfile(path, 0);
   const startPoint = path.points[0];
   const finalPoint = path.points[path.points.length - 1];
@@ -213,9 +274,10 @@ function driveRoute(graph: IRoadGraph, edgeIds: string[], startDistance: number,
 
   while (elapsedSeconds < 1200) {
     const output = computeControl(vehicle, path, profile, tracking);
+    const crossTrackMeters = distanceToPolyline(path.points, vehicle);
     tracking = output.tracking;
-    crossTrackSum += Math.abs(output.crossTrackErrorMeters);
-    crossTrackMax = Math.max(crossTrackMax, Math.abs(output.crossTrackErrorMeters));
+    crossTrackSum += crossTrackMeters;
+    crossTrackMax = Math.max(crossTrackMax, crossTrackMeters);
     sampleCount++;
     vehicle = stepVehicle(vehicle, output.command, defaultVehicleParameters, dt);
     elapsedSeconds += dt;
@@ -469,31 +531,144 @@ function main(): void {
     );
   });
 
-  safely('Late request declined', () => {
-    const shortWindowDriver = new RideDriver({
-      graph,
-      ownerHome,
-      windowOpensAtSeconds: 0,
-      windowClosesAtSeconds: 600,
-      boardingWaitSeconds: 20,
-      returnBufferSeconds: 300,
+  const runDeclineCase = (label: string, windowClosesAtSeconds: number, returnBufferSeconds: number, expectedReason: RegExp): void => {
+    safely(label, () => {
+      const shortWindowDriver = new RideDriver({
+        graph,
+        ownerHome,
+        windowOpensAtSeconds: 0,
+        windowClosesAtSeconds,
+        boardingWaitSeconds: 20,
+        returnBufferSeconds,
+      });
+      const startPose = shortWindowDriver.getVehicle();
+      const decision = shortWindowDriver.requestRide({
+        id: 'ride-late',
+        pickup: { edgeId: edgeId(nodeId(5, 5), nodeId(4, 5)), distanceAlongEdgeMeters: 100 },
+        destination: { edgeId: edgeId(nodeId(0, 4), nodeId(0, 3)), distanceAlongEdgeMeters: 100 },
+      });
+      runToState(shortWindowDriver, 'PARKED_AT_OWNER', 60);
+      const endPose = shortWindowDriver.getVehicle();
+      const states = shortWindowDriver.getTimeline().map((entry) => entry.state);
+      const stayedHome = Math.hypot(endPose.x - startPose.x, endPose.y - startPose.y) < 0.01;
+      record(
+        label,
+        !decision.accepted &&
+          expectedReason.test(decision.reason) &&
+          stayedHome &&
+          statesMatch(states, ['OWNER_WINDOW_OPEN', 'RIDE_REQUESTED', 'DECLINED', 'RETURNING_TO_OWNER', 'PARKED_AT_OWNER']),
+        `"${decision.reason}" (predicted return ${(decision.predictedReturnAtSeconds ?? Number.NaN).toFixed(0)} s, window closes ${windowClosesAtSeconds} s, ` +
+          `buffer ${returnBufferSeconds} s); states ${states.join(' > ')}`,
+      );
     });
-    const startPose = shortWindowDriver.getVehicle();
-    const decision = shortWindowDriver.requestRide({
-      id: 'ride-late',
-      pickup: { edgeId: edgeId(nodeId(5, 5), nodeId(4, 5)), distanceAlongEdgeMeters: 100 },
-      destination: { edgeId: edgeId(nodeId(0, 4), nodeId(0, 3)), distanceAlongEdgeMeters: 100 },
+  };
+
+  runDeclineCase('Late request declined', 300, 120, /^would return \d+ min late$/);
+  runDeclineCase('Buffer-cutting request declined', 600, 300, /^would cut into the 5 min return buffer by \d+ min$/);
+
+  safely('Backtracking point stays in lane', () => {
+    const polylines: IPoint[][] = [
+      [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 9.9, y: 0.01 }, { x: 20, y: 0 }],
+      [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 8, y: 0.1 }, { x: 20, y: 0 }],
+    ];
+    const allowedMeters = defaultPathBuildOptions.laneOffsetMeters + 0.5;
+    const results = polylines.map((points) => {
+      const edge = makeEdge('backtrack', 'b0', 'b1', points, false);
+      const path = buildDrivablePath(graphFromEdges([edge]), [edge.id]);
+      const worst = Math.max(...path.points.map((point) => distanceToPolyline(points, point)));
+      const maxX = Math.max(...path.points.map((point) => point.x));
+
+      return { worst, maxX };
     });
-    runToState(shortWindowDriver, 'PARKED_AT_OWNER', 60);
-    const endPose = shortWindowDriver.getVehicle();
-    const states = shortWindowDriver.getTimeline().map((entry) => entry.state);
-    const reasonMatches = /^would return \d+ min late$/.test(decision.reason);
-    const stayedHome = Math.hypot(endPose.x - startPose.x, endPose.y - startPose.y) < 0.01;
     record(
-      'Late request declined',
-      !decision.accepted && reasonMatches && stayedHome &&
-        statesMatch(states, ['OWNER_WINDOW_OPEN', 'RIDE_REQUESTED', 'DECLINED', 'RETURNING_TO_OWNER', 'PARKED_AT_OWNER']),
-      `"${decision.reason}" (predicted return ${(decision.predictedReturnAtSeconds ?? Number.NaN).toFixed(0)} s vs latest safe ${decision.latestSafeReturnAtSeconds.toFixed(0)} s); states ${states.join(' > ')}`,
+      'Backtracking point stays in lane',
+      results.every((result) => result.worst <= allowedMeters),
+      results
+        .map((result, caseIndex) => `case ${caseIndex + 1}: max ${result.worst.toFixed(3)} m from centerline (limit ${allowedMeters.toFixed(2)}), max x ${result.maxX.toFixed(2)}`)
+        .join('; '),
+    );
+  });
+
+  safely('Collinear vertices keep the fillet', () => {
+    const points: IPoint[] = [{ x: -100, y: 0 }, { x: -2, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 2 }, { x: 0, y: 100 }];
+    const edge = makeEdge('collinear', 'c0', 'c1', points, true);
+    const path = buildDrivablePath(graphFromEdges([edge]), [edge.id]);
+    const radius = minimumPathRadius(path);
+    const result = drivePath(path, checkDt);
+    const minTurnRadius = defaultPathBuildOptions.minTurnRadiusMeters;
+    record(
+      'Collinear vertices keep the fillet',
+      radius >= minTurnRadius &&
+        Math.abs(radius - defaultPathBuildOptions.cornerRadiusMeters) <= 1 &&
+        result.maxCrossTrackMeters < 0.5 &&
+        result.finalDistanceMeters <= 2,
+      `fillet radius ${radius.toFixed(2)} m (configured ${defaultPathBuildOptions.cornerRadiusMeters}, min turn ${minTurnRadius.toFixed(2)}) | ` +
+        `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | stop ${result.finalDistanceMeters.toFixed(2)} m from end`,
+    );
+  });
+
+  safely('One-way loop arcs A->B->A', () => {
+    const arc = (fromAngle: number, toAngle: number): IPoint[] =>
+      Array.from({ length: 13 }, (_, step) => {
+        const angle = fromAngle + ((toAngle - fromAngle) * step) / 12;
+
+        return { x: 50 + 50 * Math.cos(angle), y: 50 * Math.sin(angle) };
+      });
+    const northArc = makeEdge('A->B', 'A', 'B', arc(Math.PI, 0), true);
+    const southArc = makeEdge('B->A', 'B', 'A', arc(0, -Math.PI), true);
+    const straightOut = makeEdge('C->D', 'C', 'D', [{ x: 0, y: 300 }, { x: 100, y: 300 }], false);
+    const straightBack = makeEdge('D->C', 'D', 'C', [{ x: 100, y: 300 }, { x: 0, y: 300 }], false);
+    const loopGraph = graphFromEdges([northArc, southArc, straightOut, straightBack]);
+    const route = planRoute(loopGraph, 'B', 'A', { arrivalEdgeId: northArc.id });
+    const trip = planTrip(
+      loopGraph,
+      { edgeId: northArc.id, distanceAlongEdgeMeters: 30 },
+      { edgeId: southArc.id, distanceAlongEdgeMeters: 30 },
+    );
+    const uTurn = planRoute(loopGraph, 'D', 'C', { arrivalEdgeId: straightOut.id });
+    record(
+      'One-way loop arcs A->B->A',
+      route.kind === 'found' && trip.kind === 'found' && trip.edgeIds.join(',') === 'A->B,B->A' && uTurn.kind === 'unreachable',
+      `A* after A->B to A: ${route.kind === 'found' ? route.edgeIds.join(',') : route.reason}; ` +
+        `trip: ${trip.kind === 'found' ? `${trip.edgeIds.join(' > ')} ${trip.travelTimeSeconds.toFixed(1)} s` : trip.reason}; ` +
+        `true U-turn on straight two-way still rejected: ${uTurn.kind}`,
+    );
+  });
+
+  safely('Two-point 20 m path from rest', () => {
+    const path: IDrivablePath = {
+      points: [
+        { x: 0, y: 0, heading: 0, curvature: 0, distanceAlongPath: 0, speedLimitMps },
+        { x: 20, y: 0, heading: 0, curvature: 0, distanceAlongPath: 20, speedLimitMps },
+      ],
+      totalLengthMeters: 20,
+    };
+    const profile = buildSpeedProfile(path, 0);
+    const result = drivePath(path, checkDt);
+    record(
+      'Two-point 20 m path from rest',
+      result.finalDistanceMeters <= 2 && result.finalSpeedMps < 0.2 && !Number.isNaN(result.completionSeconds),
+      `${profile.distancesMeters.length} profile samples, peak target ${Math.max(...profile.targetSpeedsMps).toFixed(2)} m/s | ` +
+        `done ${result.completionSeconds.toFixed(1)} s (pred ${result.predictedSeconds.toFixed(1)} s) | stop ${result.finalDistanceMeters.toFixed(2)} m from end at ${result.finalSpeedMps.toFixed(2)} m/s`,
+    );
+  });
+
+  safely('10-point 60 m radius curve', () => {
+    const curveRadius = 60;
+    const points: IPoint[] = Array.from({ length: 10 }, (_, step) => {
+      const angle = ((Math.PI / 2) * step) / 9;
+
+      return { x: curveRadius * Math.sin(angle), y: curveRadius - curveRadius * Math.cos(angle) };
+    });
+    const edge = makeEdge('curve', 'k0', 'k1', points, true);
+    const path = buildDrivablePath(graphFromEdges([edge]), [edge.id]);
+    const deviation = Math.max(...path.points.map((point) => Math.abs(Math.hypot(point.x, point.y - curveRadius) - curveRadius)));
+    const result = drivePath(path, checkDt);
+    record(
+      '10-point 60 m radius curve',
+      result.meanCrossTrackMeters < 0.5 && deviation < 0.5 && result.finalDistanceMeters <= 2,
+      `path min radius ${minimumPathRadius(path).toFixed(1)} m, max ${deviation.toFixed(3)} m off the true arc | ` +
+        `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | stop ${result.finalDistanceMeters.toFixed(2)} m from end`,
     );
   });
 

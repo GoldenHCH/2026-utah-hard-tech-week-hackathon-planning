@@ -1,5 +1,6 @@
 import { clamp, pointAlongPolyline, polylineLength, projectOntoPolyline, slicePolyline, wrapAngle } from './geometry';
 import { indexGraph } from './planner';
+import { defaultVehicleParameters } from './types';
 import type {
   IDrivablePath,
   IPathBuildOptions,
@@ -34,6 +35,8 @@ export const defaultPathBuildOptions: IPathBuildOptions = {
   endDistanceMeters: Number.POSITIVE_INFINITY,
   laneOffsetMeters: 1.75,
   cornerRadiusMeters: 7,
+  minTurnRadiusMeters: defaultVehicleParameters.wheelbaseMeters / Math.tan(defaultVehicleParameters.maxSteeringAngle),
+  maxFilletDeviationMeters: 0.5,
   sampleSpacingMeters: 1,
 };
 
@@ -41,6 +44,10 @@ const minimumSegmentMeters = 0.05;
 const duplicateVertexMeters = 0.5;
 const straightJoinSine = 0.02;
 const arcSampleMeters = 0.25;
+const collinearTurnRadians = (2 * Math.PI) / 180;
+const backtrackTurnRadians = (150 * Math.PI) / 180;
+const backtrackMaxLengthMeters = 3;
+const miterLimitLaneOffsets = 2;
 
 export function buildDrivablePath(
   graph: IRoadGraph,
@@ -59,8 +66,8 @@ export function buildDrivablePath(
     return { points: [], totalLengthMeters: 0 };
   }
 
-  const corners = dropNearDuplicates(joinSegments(segments));
-  const dense = filletCorners(corners, options.cornerRadiusMeters);
+  const corners = collapseCollinear(dropNearDuplicates(joinSegments(segments)));
+  const dense = filletCorners(corners, options);
 
   return resamplePath(dense, options.sampleSpacingMeters, Math.atan2(firstSegment.directionY, firstSegment.directionX));
 }
@@ -118,7 +125,9 @@ function collectOffsetSegments(edges: IRoadEdge[], options: IPathBuildOptions): 
     const edgeLength = polylineLength(edge.points);
     const fromDistance = isFirstEdge ? clamp(options.startDistanceMeters, 0, edgeLength) : 0;
     const toDistance = isLastEdge ? clamp(options.endDistanceMeters, fromDistance, edgeLength) : edgeLength;
-    const points = isFirstEdge || isLastEdge ? slicePolyline(edge.points, fromDistance, toDistance) : edge.points;
+    const points = cleanCenterline(
+      isFirstEdge || isLastEdge ? slicePolyline(edge.points, fromDistance, toDistance) : edge.points,
+    );
     const offsetMeters = edge.isOneWay ? 0 : options.laneOffsetMeters;
 
     for (let i = 1; i < points.length; i++) {
@@ -153,6 +162,50 @@ function collectOffsetSegments(edges: IRoadEdge[], options: IPathBuildOptions): 
   });
 
   return segments;
+}
+
+function turnAngleBetween(first: IPoint, corner: IPoint, next: IPoint): number {
+  const incomingX = corner.x - first.x;
+  const incomingY = corner.y - first.y;
+  const outgoingX = next.x - corner.x;
+  const outgoingY = next.y - corner.y;
+
+  return Math.atan2(incomingX * outgoingY - incomingY * outgoingX, incomingX * outgoingX + incomingY * outgoingY);
+}
+
+export function cleanCenterline(points: IPoint[]): IPoint[] {
+  const kept: IPoint[] = [];
+
+  for (const point of points) {
+    const last = kept[kept.length - 1];
+    const beforeLast = kept[kept.length - 2];
+
+    if (last && Math.hypot(point.x - last.x, point.y - last.y) < duplicateVertexMeters) {
+      continue;
+    }
+
+    const isShortBacktrack =
+      last !== undefined &&
+      beforeLast !== undefined &&
+      Math.abs(turnAngleBetween(beforeLast, last, point)) > backtrackTurnRadians &&
+      Math.hypot(point.x - last.x, point.y - last.y) < backtrackMaxLengthMeters;
+
+    if (isShortBacktrack) {
+      continue;
+    }
+
+    kept.push({ x: point.x, y: point.y });
+  }
+
+  const finalPoint = points[points.length - 1];
+  const lastKept = kept[kept.length - 1];
+
+  if (finalPoint && lastKept && kept.length > 1 && (lastKept.x !== finalPoint.x || lastKept.y !== finalPoint.y)) {
+    lastKept.x = finalPoint.x;
+    lastKept.y = finalPoint.y;
+  }
+
+  return kept;
 }
 
 function joinSegments(segments: IOffsetSegment[]): IDenseVertex[] {
@@ -195,11 +248,19 @@ function joinSegments(segments: IOffsetSegment[]): IDenseVertex[] {
     const alongIncoming =
       ((outgoing.startX - incoming.startX) * outgoing.directionY - (outgoing.startY - incoming.startY) * outgoing.directionX) /
       turnSine;
-    vertices.push({
-      x: incoming.startX + incoming.directionX * alongIncoming,
-      y: incoming.startY + incoming.directionY * alongIncoming,
-      speedLimitMps: outgoing.speedLimitMps,
-    });
+    const miterX = incoming.startX + incoming.directionX * alongIncoming;
+    const miterY = incoming.startY + incoming.directionY * alongIncoming;
+    const joinMidX = (incoming.endX + outgoing.startX) / 2;
+    const joinMidY = (incoming.endY + outgoing.startY) / 2;
+    const miterLimit = miterLimitLaneOffsets * Math.max(incoming.offsetMeters, outgoing.offsetMeters) + 0.01;
+
+    if (Math.hypot(miterX - joinMidX, miterY - joinMidY) > miterLimit) {
+      vertices.push({ x: incoming.endX, y: incoming.endY, speedLimitMps: Math.min(incoming.speedLimitMps, outgoing.speedLimitMps) });
+      vertices.push({ x: outgoing.startX, y: outgoing.startY, speedLimitMps: outgoing.speedLimitMps });
+      continue;
+    }
+
+    vertices.push({ x: miterX, y: miterY, speedLimitMps: outgoing.speedLimitMps });
   }
 
   vertices.push({ x: last.endX, y: last.endY, speedLimitMps: last.speedLimitMps });
@@ -232,7 +293,61 @@ function dropNearDuplicates(vertices: IDenseVertex[]): IDenseVertex[] {
   return kept;
 }
 
-function filletCorners(corners: IDenseVertex[], cornerRadiusMeters: number): IDenseVertex[] {
+function collapseCollinear(vertices: IDenseVertex[]): IDenseVertex[] {
+  const first = vertices[0];
+  const last = vertices[vertices.length - 1];
+
+  if (!first || !last || vertices.length < 3) {
+    return vertices;
+  }
+
+  const kept: IDenseVertex[] = [{ ...first }];
+
+  for (let i = 1; i < vertices.length - 1; i++) {
+    const previous = kept[kept.length - 1];
+    const corner = vertices[i];
+    const next = vertices[i + 1];
+
+    if (!previous || !corner || !next) {
+      continue;
+    }
+
+    if (Math.abs(turnAngleBetween(previous, corner, next)) < collinearTurnRadians) {
+      previous.speedLimitMps = Math.min(previous.speedLimitMps, corner.speedLimitMps);
+      continue;
+    }
+
+    kept.push({ ...corner });
+  }
+
+  kept.push({ ...last });
+
+  return kept;
+}
+
+function chooseTangentLength(
+  turnAngle: number,
+  incomingLength: number,
+  outgoingLength: number,
+  incomingAllowance: number,
+  outgoingAllowance: number,
+  options: IPathBuildOptions,
+): number {
+  const halfTurnTangent = Math.tan(Math.abs(turnAngle) / 2);
+  const fittingRadius = Math.min(incomingAllowance, outgoingAllowance) / halfTurnTangent;
+  const deviationPerMeterOfRadius = 1 / Math.cos(Math.abs(turnAngle) / 2) - 1;
+  const deviationLimitedRadius = options.maxFilletDeviationMeters / Math.max(deviationPerMeterOfRadius, 1e-9);
+  const desiredRadius = Math.max(options.cornerRadiusMeters, Math.min(deviationLimitedRadius, fittingRadius));
+  const tangentLength = Math.min(desiredRadius * halfTurnTangent, incomingAllowance, outgoingAllowance);
+
+  if (tangentLength / halfTurnTangent >= options.minTurnRadiusMeters) {
+    return tangentLength;
+  }
+
+  return Math.min(options.minTurnRadiusMeters * halfTurnTangent, incomingLength, outgoingLength);
+}
+
+function filletCorners(corners: IDenseVertex[], options: IPathBuildOptions): IDenseVertex[] {
   const first = corners[0];
   const last = corners[corners.length - 1];
 
@@ -268,9 +383,14 @@ function filletCorners(corners: IDenseVertex[], cornerRadiusMeters: number): IDe
     }
 
     const halfTurnTangent = Math.tan(Math.abs(turnAngle) / 2);
-    const incomingAllowance = i === 1 ? incomingLength : incomingLength / 2;
-    const outgoingAllowance = i === corners.length - 2 ? outgoingLength : outgoingLength / 2;
-    const tangentLength = Math.min(cornerRadiusMeters * halfTurnTangent, incomingAllowance, outgoingAllowance);
+    const tangentLength = chooseTangentLength(
+      turnAngle,
+      incomingLength,
+      outgoingLength,
+      i === 1 ? incomingLength : incomingLength / 2,
+      i === corners.length - 2 ? outgoingLength : outgoingLength / 2,
+      options,
+    );
     const arcRadius = tangentLength / halfTurnTangent;
     const turnSide = Math.sign(turnAngle);
     const arcStartX = corner.x - incomingX * tangentLength;
@@ -335,21 +455,21 @@ function resamplePath(dense: IDenseVertex[], spacingMeters: number, fallbackHead
     });
   }
 
-  const points: IPathPoint[] = positions.map((position, i) => ({
+  const points: IPathPoint[] = positions.map((position, pointIndex) => ({
     x: position.x,
     y: position.y,
-    heading: estimateHeading(positions, i, fallbackHeading),
-    curvature: estimateCurvature(positions, i),
-    distanceAlongPath: (totalLengthMeters * i) / sampleCount,
+    heading: estimateHeading(positions, pointIndex, fallbackHeading),
+    curvature: estimateCurvature(positions, pointIndex),
+    distanceAlongPath: (totalLengthMeters * pointIndex) / sampleCount,
     speedLimitMps: position.speedLimitMps,
   }));
 
   return { points, totalLengthMeters };
 }
 
-function estimateHeading(positions: IDenseVertex[], i: number, fallbackHeading: number): number {
-  const before = positions[Math.max(0, i - 1)];
-  const after = positions[Math.min(positions.length - 1, i + 1)];
+function estimateHeading(positions: IDenseVertex[], pointIndex: number, fallbackHeading: number): number {
+  const before = positions[Math.max(0, pointIndex - 1)];
+  const after = positions[Math.min(positions.length - 1, pointIndex + 1)];
 
   if (!before || !after || Math.hypot(after.x - before.x, after.y - before.y) < 1e-9) {
     return fallbackHeading;
@@ -358,8 +478,8 @@ function estimateHeading(positions: IDenseVertex[], i: number, fallbackHeading: 
   return wrapAngle(Math.atan2(after.y - before.y, after.x - before.x));
 }
 
-function estimateCurvature(positions: IDenseVertex[], i: number): number {
-  const centerIndex = clamp(i, 1, positions.length - 2);
+function estimateCurvature(positions: IDenseVertex[], pointIndex: number): number {
+  const centerIndex = clamp(pointIndex, 1, positions.length - 2);
   const before = positions[centerIndex - 1];
   const center = positions[centerIndex];
   const after = positions[centerIndex + 1];

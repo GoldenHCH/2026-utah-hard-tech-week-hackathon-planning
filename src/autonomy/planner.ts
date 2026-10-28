@@ -1,3 +1,4 @@
+import { pointAlongPolyline, polylineLength } from './geometry';
 import type {
   IRoadEdge,
   IRoadGraph,
@@ -20,10 +21,13 @@ export interface IGraphIndex {
   nodesById: Map<string, IRoadNode>;
   edgesById: Map<string, IRoadEdge>;
   outgoingByNodeId: Map<string, IRoadEdge[]>;
+  reverseTwinByEdgeId: Map<string, string>;
   maxSpeedLimitMps: number;
 }
 
 const sameEdgeOvershootMeters = 1;
+const retraceToleranceMeters = 1;
+const retraceSampleCount = 8;
 const graphIndexCache = new WeakMap<IRoadGraph, IGraphIndex>();
 
 export function edgeTravelTimeSeconds(edge: IRoadEdge): number {
@@ -49,18 +53,51 @@ export function indexGraph(graph: IRoadGraph): IGraphIndex {
     maxSpeedLimitMps = Math.max(maxSpeedLimitMps, edge.speedLimitMps);
   }
 
-  const index = { nodesById, edgesById, outgoingByNodeId, maxSpeedLimitMps };
+  const reverseTwinByEdgeId = new Map<string, string>();
+
+  for (const edge of graph.edges) {
+    const twin = (outgoingByNodeId.get(edge.to) ?? []).find(
+      (candidate) => candidate.to === edge.from && retracesEdge(edge, candidate),
+    );
+
+    if (twin) {
+      reverseTwinByEdgeId.set(edge.id, twin.id);
+    }
+  }
+
+  const index = { nodesById, edgesById, outgoingByNodeId, reverseTwinByEdgeId, maxSpeedLimitMps };
   graphIndexCache.set(graph, index);
 
   return index;
 }
 
-function isUTurn(arrivalEdge: IRoadEdge | undefined, departureEdge: IRoadEdge | undefined): boolean {
+function retracesEdge(arrivalEdge: IRoadEdge, departureEdge: IRoadEdge): boolean {
+  const arrivalLength = polylineLength(arrivalEdge.points);
+  const departureLength = polylineLength(departureEdge.points);
+
+  if (Math.abs(arrivalLength - departureLength) > 2 * retraceToleranceMeters) {
+    return false;
+  }
+
+  for (let sample = 0; sample <= retraceSampleCount; sample++) {
+    const fraction = sample / retraceSampleCount;
+    const alongArrival = pointAlongPolyline(arrivalEdge.points, arrivalLength * fraction);
+    const alongDeparture = pointAlongPolyline(departureEdge.points, departureLength * (1 - fraction));
+
+    if (Math.hypot(alongArrival.x - alongDeparture.x, alongArrival.y - alongDeparture.y) > retraceToleranceMeters) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function isUTurn(index: IGraphIndex, arrivalEdge: IRoadEdge | undefined, departureEdge: IRoadEdge | undefined): boolean {
   if (!arrivalEdge || !departureEdge) {
     return false;
   }
 
-  return arrivalEdge.from === departureEdge.to && arrivalEdge.to === departureEdge.from;
+  return index.reverseTwinByEdgeId.get(arrivalEdge.id) === departureEdge.id;
 }
 
 function popCheapest(openEntries: ISearchEntry[]): ISearchEntry | undefined {
@@ -129,12 +166,12 @@ export function planRoute(
     closedKeys.add(current.key);
     const arrivalEdge = current.arrivalEdgeId ? index.edgesById.get(current.arrivalEdgeId) : undefined;
 
-    if (current.nodeId === goalNodeId && !isUTurn(arrivalEdge, departureEdge)) {
+    if (current.nodeId === goalNodeId && !isUTurn(index, arrivalEdge, departureEdge)) {
       return reconstructRoute(current, parentByKey, startKey);
     }
 
     for (const edge of index.outgoingByNodeId.get(current.nodeId) ?? []) {
-      if (closedKeys.has(edge.id) || isUTurn(arrivalEdge, edge)) {
+      if (closedKeys.has(edge.id) || isUTurn(index, arrivalEdge, edge)) {
         continue;
       }
 

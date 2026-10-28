@@ -23,11 +23,11 @@ const feedforwardPreviewMeters = 1;
 
 export function projectOntoPath(path: IDrivablePath, position: IPoint, startIndex: number): IProjection {
   const points = path.points;
-  let i = clamp(startIndex, 0, Math.max(0, points.length - 2));
+  let segmentIndex = clamp(startIndex, 0, Math.max(0, points.length - 2));
 
-  while (i < points.length - 1) {
-    const start = points[i];
-    const end = points[i + 1];
+  while (segmentIndex < points.length - 1) {
+    const start = points[segmentIndex];
+    const end = points[segmentIndex + 1];
 
     if (!start || !end) {
       break;
@@ -41,19 +41,22 @@ export function projectOntoPath(path: IDrivablePath, position: IPoint, startInde
         ? ((position.x - start.x) * segmentX + (position.y - start.y) * segmentY) / segmentLengthSquared
         : 1;
 
-    if (fraction > 1 && i < points.length - 2) {
-      i++;
+    if (fraction > 1 && segmentIndex < points.length - 2) {
+      segmentIndex++;
       continue;
     }
 
     const segmentLength = Math.sqrt(segmentLengthSquared);
-    const crossTrackErrorMeters =
-      segmentLength > 1e-6
-        ? (segmentX * (position.y - start.y) - segmentY * (position.x - start.x)) / segmentLength
-        : Math.hypot(position.x - start.x, position.y - start.y);
+    const clampedFraction = clamp(fraction, 0, 1);
+    const offsetDistance = Math.hypot(
+      position.x - (start.x + segmentX * clampedFraction),
+      position.y - (start.y + segmentY * clampedFraction),
+    );
+    const sideOfPath = segmentX * (position.y - start.y) - segmentY * (position.x - start.x);
+    const crossTrackErrorMeters = sideOfPath < 0 ? -offsetDistance : offsetDistance;
 
     return {
-      nearestIndex: i,
+      nearestIndex: segmentIndex,
       distanceAlongPathMeters: start.distanceAlongPath + Math.max(0, fraction) * segmentLength,
       crossTrackErrorMeters,
     };
@@ -70,14 +73,14 @@ export function projectOntoPath(path: IDrivablePath, position: IPoint, startInde
 
 function pointAtPathDistance(path: IDrivablePath, distanceMeters: number, hintIndex: number): IPoint {
   const points = path.points;
-  let i = clamp(hintIndex, 0, Math.max(0, points.length - 2));
+  let segmentIndex = clamp(hintIndex, 0, Math.max(0, points.length - 2));
 
-  while (i < points.length - 2 && (points[i + 1]?.distanceAlongPath ?? 0) < distanceMeters) {
-    i++;
+  while (segmentIndex < points.length - 2 && (points[segmentIndex + 1]?.distanceAlongPath ?? 0) < distanceMeters) {
+    segmentIndex++;
   }
 
-  const start = points[i];
-  const end = points[i + 1] ?? start;
+  const start = points[segmentIndex];
+  const end = points[segmentIndex + 1] ?? start;
 
   if (!start || !end) {
     return { x: 0, y: 0 };
@@ -154,7 +157,7 @@ export function computeControl(
   const targetDistance = Math.max(Math.hypot(target.x - vehicle.x, target.y - vehicle.y), 1e-3);
   const bearingError = wrapAngle(Math.atan2(target.y - vehicle.y, target.x - vehicle.x) - vehicle.heading);
   const steeringAngle = Math.atan2(2 * vehicleParameters.wheelbaseMeters * Math.sin(bearingError), targetDistance);
-  const targetSpeedMps = speedAtDistance(path, profile, projection.distanceAlongPathMeters, projection.nearestIndex);
+  const targetSpeedMps = speedAtDistance(profile, projection.distanceAlongPathMeters);
 
   return {
     command: {
@@ -188,7 +191,7 @@ function chooseAcceleration(
   }
 
   const previewDistance = Math.min(path.totalLengthMeters, projection.distanceAlongPathMeters + feedforwardPreviewMeters);
-  const previewSpeed = speedAtDistance(path, profile, previewDistance, projection.nearestIndex);
+  const previewSpeed = speedAtDistance(profile, previewDistance);
   const previewSpan = Math.max(previewDistance - projection.distanceAlongPathMeters, 1e-3);
   const feedforwardAcceleration = (previewSpeed * previewSpeed - targetSpeedMps * targetSpeedMps) / (2 * previewSpan);
 

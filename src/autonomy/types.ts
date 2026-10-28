@@ -82,6 +82,7 @@ export interface IDrivablePath {
 }
 
 export interface ISpeedProfile {
+  distancesMeters: number[];
   targetSpeedsMps: number[];
 }
 
@@ -90,6 +91,8 @@ export interface IPathBuildOptions {
   endDistanceMeters: number;
   laneOffsetMeters: number;
   cornerRadiusMeters: number;
+  minTurnRadiusMeters: number;
+  maxFilletDeviationMeters: number;
   sampleSpacingMeters: number;
 }
 
