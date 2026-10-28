@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Veylo · Downtown Salt Lake City</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <div id="scene-root" class="scene-root"></div>
+
+      <section id="hud-panel" class="hud-panel" aria-label="Simulation status" data-collapsed="true">
+        <div class="hud-header">
+          <h1 class="hud-title">Veylo <span>Downtown SLC</span></h1>
+          <button type="button" id="hud-toggle" class="hud-toggle" aria-expanded="false" aria-controls="hud-details">
+            <span id="hud-summary"></span>
+            <span class="hud-toggle-chevron" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div id="hud-details" class="hud-details">
+          <dl class="hud-stats">
+            <div><dt>Clock</dt><dd id="hud-clock">–</dd></div>
+            <div><dt>Time</dt><dd id="hud-time-scale">1×</dd></div>
+            <div><dt>Speed</dt><dd id="hud-speed">0 mph</dd></div>
+            <div><dt>Steering</dt><dd id="hud-steering">0.0°</dd></div>
+            <div><dt>Cross-track</dt><dd id="hud-cross-track-now">0.00 m</dd></div>
+            <div><dt>Mean / max</dt><dd id="hud-cross-track-stats">0.00 / 0.00 m</dd></div>
+            <div><dt>Route</dt><dd id="hud-route-length">0.00 km</dd></div>
+            <div><dt>View</dt><dd id="hud-view">Orbit</dd></div>
+            <div><dt>Driver</dt><dd id="hud-driver">–</dd></div>
+            <div class="hud-stat-secondary"><dt>FPS</dt><dd id="hud-fps">–</dd></div>
+          </dl>
+          <div id="driver-control" class="driver-control"></div>
+          <p id="hud-world-counts" class="hud-world-counts"></p>
+        </div>
+      </section>
+
+      <nav class="toolbar" aria-label="View controls">
+        <button type="button" data-camera-mode="orbit" aria-pressed="true">Orbit<kbd>1</kbd></button>
+        <button type="button" data-camera-mode="chase" aria-pressed="false">Chase<kbd>2</kbd></button>
+        <button type="button" data-camera-mode="topdown" aria-pressed="false">Top-down<kbd>3</kbd></button>
+        <button type="button" id="graph-toggle" class="toolbar-graph" aria-pressed="false">Graph<kbd>G</kbd></button>
+      </nav>
+
+      <aside id="ride-panel" class="ride-panel" aria-label="Ride" data-expanded="false" hidden>
+        <button
+          type="button"
+          id="ride-sheet-handle"
+          class="ride-sheet-handle"
+          aria-controls="ride-panel"
+          aria-expanded="false"
+          aria-label="Expand ride details"
+        ></button>
+
+        <header class="ride-header">
+          <h2 class="ride-title">Ride <span class="ride-live" aria-hidden="true"></span></h2>
+          <p id="ride-hint" class="ride-hint" hidden></p>
+        </header>
+
+        <div class="ride-stops">
+          <div id="ride-pickup" class="ride-stop" data-empty="true">
+            <span class="ride-dot ride-dot--pickup" aria-hidden="true"></span>
+            <div class="ride-stop-text">
+              <span class="ride-stop-caption">Pickup</span>
+              <span id="ride-pickup-label" class="ride-stop-label"></span>
+            </div>
+          </div>
+          <div id="ride-dropoff" class="ride-stop" data-empty="true">
+            <span class="ride-dot ride-dot--dropoff" aria-hidden="true"></span>
+            <div class="ride-stop-text">
+              <span class="ride-stop-caption">Drop-off</span>
+              <span id="ride-dropoff-label" class="ride-stop-label"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="ride-actions">
+          <button type="button" id="ride-request" class="ride-button ride-button--primary" disabled>Request ride</button>
+          <button type="button" id="ride-reset" class="ride-button" disabled>Reset</button>
+          <button type="button" id="ride-demo" class="ride-button" aria-pressed="false">Run demo</button>
+        </div>
+
+        <p id="ride-busy" class="ride-busy" role="status" hidden></p>
+
+        <section id="ride-decision" class="ride-decision" aria-live="polite" hidden>
+          <h3 id="ride-decision-headline" class="ride-decision-headline"></h3>
+          <p id="ride-decision-detail" class="ride-decision-detail"></p>
+          <dl id="ride-decision-legs" class="ride-decision-legs">
+            <div><dt>To pickup</dt><dd id="ride-leg-pickup">–</dd></div>
+            <div><dt>Trip</dt><dd id="ride-leg-destination">–</dd></div>
+            <div><dt>Back home</dt><dd id="ride-leg-owner">–</dd></div>
+            <div><dt>Home by</dt><dd id="ride-leg-return">–</dd></div>
+          </dl>
+        </section>
+
+        <p id="ride-narration" class="ride-narration" role="status" hidden></p>
+
+        <section class="ride-section" aria-labelledby="ride-steps-title">
+          <h3 id="ride-steps-title" class="ride-section-title">Status</h3>
+          <ol id="ride-steps" class="ride-steps"></ol>
+        </section>
+
+        <section class="ride-section" aria-labelledby="owner-window-title">
+          <h3 id="owner-window-title" class="ride-section-title">Owner window</h3>
+          <div class="owner-window">
+            <div class="owner-window-track">
+              <div id="owner-window-elapsed" class="owner-window-elapsed"></div>
+              <span class="owner-window-marker owner-window-marker--safe" data-window-marker="safe" hidden></span>
+              <span class="owner-window-marker owner-window-marker--predicted" data-window-marker="predicted" hidden></span>
+              <span class="owner-window-marker owner-window-marker--actual" data-window-marker="actual" hidden></span>
+              <span class="owner-window-marker owner-window-marker--now" data-window-marker="now" hidden></span>
+            </div>
+            <div id="owner-window-ticks" class="owner-window-ticks" aria-hidden="true"></div>
+            <dl class="owner-window-legend">
+              <div class="owner-window-legend-item owner-window-legend-item--now" data-window-legend="now" hidden>
+                <dt>Now</dt><dd>–</dd>
+              </div>
+              <div class="owner-window-legend-item owner-window-legend-item--predicted" data-window-legend="predicted" hidden>
+                <dt>Predicted return</dt><dd>–</dd>
+              </div>
+              <div class="owner-window-legend-item owner-window-legend-item--safe" data-window-legend="safe" hidden>
+                <dt>Latest safe return</dt><dd>–</dd>
+              </div>
+              <div class="owner-window-legend-item owner-window-legend-item--actual" data-window-legend="actual" hidden>
+                <dt>Returned</dt><dd>–</dd>
+              </div>
+            </dl>
+          </div>
+        </section>
+
+        <section class="ride-section" aria-labelledby="ride-clock-title">
+          <h3 id="ride-clock-title" class="ride-section-title">Sim clock</h3>
+          <div class="ride-clock-row">
+            <span id="ride-clock" class="ride-clock">–</span>
+            <button type="button" class="ride-button ride-button--small" data-advance-seconds="900" disabled>+15 min</button>
+            <button type="button" class="ride-button ride-button--small" data-advance-seconds="3600" disabled>+1 hour</button>
+          </div>
+          <div class="ride-controls-row">
+            <div class="segmented" role="group" aria-label="Time scale">
+              <button type="button" data-time-scale="1" aria-pressed="true">1×</button>
+              <button type="button" data-time-scale="5" aria-pressed="false">5×</button>
+              <button type="button" data-time-scale="20" aria-pressed="false">20×</button>
+            </div>
+            <label class="ride-toggle">
+              <input type="checkbox" id="ride-chase-auto" />
+              <span>Chase cam auto</span>
+            </label>
+          </div>
+        </section>
+
+        <section id="ride-summary" class="ride-summary" hidden>
+          <h3 id="ride-summary-title" class="ride-summary-title"></h3>
+          <dl id="ride-summary-rows" class="ride-summary-rows"></dl>
+        </section>
+      </aside>
+
+      <div id="status-overlay" class="status-overlay" role="status" data-state="loading">Loading…</div>
+
+      <footer class="attribution">© OpenStreetMap contributors</footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

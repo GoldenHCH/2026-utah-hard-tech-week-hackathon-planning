@@ -1,0 +1,29 @@
+{
+  "name": "veylo-sim",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit -p tsconfig.json && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "fetch-osm": "tsx scripts/fetch-osm.ts",
+    "build-world": "tsx scripts/build-world.ts",
+    "ride-check": "tsx scripts/ride-check.ts",
+    "record-driving": "tsx scripts/record-driving.ts",
+    "train-driver": "bash scripts/train-driver.sh",
+    "eval-policy": "tsx scripts/eval-policy.ts",
+    "results": "tsx scripts/results.ts"
+  },
+  "dependencies": {
+    "three": "0.186.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "@types/three": "0.186.0",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "vite": "8.3.5"
+  }
+}

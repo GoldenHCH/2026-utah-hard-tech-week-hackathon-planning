@@ -1,115 +1,154 @@
-# Hackathon Starter Kit
+# Veylo
 
-Agent rules, prompts, and templates for building winning hackathon projects fast with Claude Code (or any agent that reads `AGENTS.md`).
+Most privately owned cars sit parked most of the day. Veylo lets the owner's own car drive itself as a robotaxi during that idle window and always brings it home before the owner needs it. This repo is a browser 3D simulation of that car on real downtown Salt Lake City streets: it plans its route, drives the ride with a neural network trained this week, checks every request against the owner's schedule, and declines the ones that would bring it home late.
 
-**Built for Angular.** The rules target **Angular 21+ (standalone) · Angular Material · SCSS · Firebase Cloud Functions · Firestore**.
+**Live demo:** <!-- LIVE_URL -->
 
-> **Using a different framework?** Keep `rules/hackathon.md`, `rules/ai.md`, `rules/git.md`, the agent workflow in `AGENTS.md`, the prompts, and the templates — those are framework-agnostic. Then rewrite or replace `angular.md`, `scss.md`, `ui.md`, and `firebase.md` for your stack (e.g., `react.md`, `tailwind.md`, `supabase.md`), adjust `typescript.md` as needed, and update the rule-file table in `AGENTS.md` to match.
+Open on a phone or a laptop; no install.
 
-## Use it tonight
+## Demo flow
 
-1. Click **Use this template** (or copy the files into your project).
-2. Pick your bounty with `brief/pick-a-bounty.md`.
-3. Fill in `brief/brief.md` and the **Project Overview** in `AGENTS.md`.
-4. Follow the prompts in `prompts/` in order.
+**Scripted demo** — press **Run demo** in the ride panel.
 
-## Day 0 — before the clock starts
+| Step | What the judge sees |
+|---|---|
+| 1. Request 1 | "Request 1: airport → Olympic venue. Accepted, back with N min to spare." Pickup is the "To SLC Airport" label at the west end of North Temple; drop-off is the Olympic venue (hypothetical) at the Delta Center. |
+| 2. The ride | The car leaves the owner's home, drives to the pickup, boards, drives to the venue and returns home, in chase camera at 20× time. The HUD shows speed, steering angle, cross-track error and predicted vs actual return time. |
+| 3. Clock jump | "Back home N min before the owner needs the car." The clock skips to 3 minutes before the latest safe return (owner window 9:00–17:00, 5 min return buffer, so 16:52). |
+| 4. Request 2 | "Request 2: home → the airport." |
+| 5. Declined | "Request 2 declined: would return N min late. The owner's return time comes first." |
+| 6. Parked | The car parks at home; the panel shows the summary with the spare time. |
 
-Everything here costs zero hackathon hours if you do it beforehand.
+**Click-to-ride** — after the demo, or instead of it:
 
-- [ ] This kit, with the per-project swaps below done
-- [ ] A hosting account, live and deployable (Firebase Hosting, Vercel)
-- [ ] A database you never think about (Firestore)
-- [ ] An email API key (Resend, Mailgun) — a real email landing beats a mockup
-- [ ] An AI orchestrator with two providers connected (e.g., Conductor with Claude Code + Codex), so you can switch when you hit a limit
-- [ ] Your model API keys, with credits
+1. Tap a road to set the pickup.
+2. Tap a road to set the drop-off.
+3. Press **Request ride**. The panel shows accepted with the spare minutes, or declined with the reason.
+4. **Driver** toggle: **Neural network** or **Classical**. If the neural driver trips the safety monitor, a badge names the street where the classical controller took over.
+5. Time: **1×**, **5×**, **20×**, plus **+15 min** and **+1 hour** to move the owner's clock.
+6. Cameras: **Orbit** (1), **Chase** (2), **Top-down** (3); **Graph** (G) overlays the directed road graph; **Chase cam auto** switches to the chase camera while the car drives. The planned path and the driven trail are drawn during every ride.
 
-Tokens are a budget. Small sessions with less context burn fewer of them.
+## How it works
 
-## The workflow
+The simulation and the driver are separate. `src/simulation/` (world data, pure TypeScript, no Three.js) and `src/rendering/` (Three.js scene, cameras, HUD) know nothing about how the car is driven. `src/autonomy/` is the driver: planner, lanes, speed profile, controllers and the ride state machine. `src/integration/` connects the two.
 
-| Step | What | Where |
-|------|------|-------|
-| 1 | Read the rubric, research every brief, pick one | `brief/pick-a-bounty.md`, `prompts/01-research-bounties.md` |
-| 2 | Fill in the brief | `brief/brief.md` |
-| 3 | General plan: phases built to run in parallel, blocking work first | `plans/00-general.md`, `prompts/02-general-plan.md` |
-| 4 | Per phase, in a new session: plan, build, skim, commit, PR | `plans/phase-template.md`, `prompts/03-phase-plan.md`, `prompts/04-parallel-phases.md` |
-| 5 | Last mile: audit, persona reviews, UI polish with the `frontend-design` plugin, mobile, live URL | `prompts/05-audit.md`, `prompts/06-persona-review.md`, `prompts/07-ui-polish.md` |
+### The world: OpenStreetMap
 
-What it skips on purpose: subagent-driven development, test suites written for coverage, full code reviews, and cosmetic fixes. Polish what the judge sees, not what the judge might read.
+- **Data source:** © OpenStreetMap contributors, via Overpass API. Raw downloads are committed in `data/osm/` (roads, building tags, building footprints) for the box south 40.755, west -111.910, north 40.775, east -111.875. The demo never calls Overpass at runtime.
+- **Projection:** lat/lon to local metres around (40.765, -111.8925), x east and y north.
+- **Graph (`scripts/build-world.ts`):** intersections become nodes, interior OSM nodes become polyline points, `oneway` is respected and two-way streets get one edge per direction. Nodes within 2 m are snapped, the graph is clipped to the box, and only the largest strongly connected component is kept: 915 nodes and 1,673 directed edges.
+- **Buildings:** 2,519 counter-clockwise footprints, height from `height`, else `building:levels` × 3.5 m, else a default per building type.
+- **Landmarks:** found by name in the data: the Delta Center venue, the west end of North Temple (toward the airport) and the owner's home.
+- **Output:** `public/data/slc-world.json`, typed by `src/simulation/types.ts`.
 
-> **If you're new to coding,** skim less and read more. Skimming AI output works when you can tell it's wrong. That's the one corner not to cut.
+### The driver
 
-## Why it's split
+| Stage | File | What it does |
+|---|---|---|
+| Route | `src/autonomy/planner.ts` | A* over the directed graph, cost = edge length / speed limit (travel time). |
+| Lanes | `src/autonomy/lanes.ts` | Drives the centre of a travel lane, not the road centreline. Lane offsets come from the OSM lane count (3.5 m per lane). Before a left turn it moves to the leftmost travel lane, before a right turn or the stop to the rightmost; lane changes are spread over at least 40 m and kept clear of junctions. |
+| Speed | `src/autonomy/speed.ts` | Speed cap per metre: the speed limit, 2.5 m/s² lateral acceleration on the path curvature, 1.5 m/s in corners tighter than the car can turn; then acceleration (1.5 m/s²) and braking (2 m/s²) passes down to 0 at the stop. |
+| Classical controller | `src/autonomy/controller.ts` | Pure pursuit on a kinematic bicycle model (2.8 m wheelbase, 35° max steering, rate-limited). Lookahead 0.5 s × speed, clamped to 3–12 m; speed tracking with feedforward from the profile. |
+| Ride rules | `src/autonomy/ride.ts` | Owner window rules, below. |
 
-One giant `AGENTS.md` eats context on every turn. Here `AGENTS.md` is a short index, and the detailed rules live in `rules/`. The agent loads only the files that matter for the task at hand.
+### The neural driving policy
 
+- **Inputs (49 features, `src/autonomy/learned/features.ts`):** 10 preview points along the planned path, spaced 3–8 m with speed, each as x, y, heading error and curvature in the car's frame; plus speed, current steering, cross-track error, heading error, distance to the stop (clipped to 80 m), a near-stop flag, the speed limit, the max curvature in the next 30 m and the share of preview points past the path end.
+- **Network (`src/autonomy/learned/policy.ts`):** MLP, 3 hidden layers of 96 tanh units, 23,618 parameters. Outputs steering angle and acceleration. It runs in the browser in plain TypeScript from `public/models/driving-policy.json`.
+- **Training (`training/train.py`, PyTorch):** imitation of the classical controller (the expert). Loss is MSE on standardized outputs with steering weighted 3×.
+- **Noise injection:** in round 0, 80% of legs start up to 1.5 m and 15° off the path and get random steering perturbations (up to 8° for 0.5–1.5 s); the car drives the perturbed command while the expert's command is recorded as the label, so the network learns how to recover.
+- **DAgger:** rounds 1 and 2 let the current network drive, relabel every state with the expert's command, and retrain on all rounds.
+- **Held-out routes:** six pickup/drop-off pairs are never used for training, and no training leg shares more than 2 road segments with a held-out passenger leg.
+- **Safety monitor (`src/autonomy/learned/safety.ts`):** the neural driver hands the rest of the leg to the classical controller if cross-track error exceeds 2.0 m, heading error exceeds 45°, the car stalls for 3 s short of the stop, or the command is out of range or not finite.
+
+### Owner window
+
+- The car is available only inside the owner's window (default 9:00–17:00) and must be parked at home 5 minutes before it closes.
+- Each request is planned in full before it is accepted: current position → pickup → drop-off → home, using the same planner and speed profile the car drives.
+- Accepted only if the predicted return is before the latest safe return; the panel shows the spare minutes. Otherwise declined with the reason: "would return N min late", or "would cut into the 5 min return buffer by N min".
+
+## Results
+
+`npm run eval-policy` drives full rides (home → pickup → drop-off → home) with both drivers on the demo route and six held-out routes and writes [`docs/ai-driver-results.md`](docs/ai-driver-results.md). `npm run results` drives five rides with each driver plus a declined late request and writes [`docs/results.md`](docs/results.md): route, length, A* planning time, cross-track error, lane-centre accuracy, predicted vs actual arrival, return margin, fallbacks and decision.
+
+In the current AI driver table, all 14 runs (7 routes × 2 drivers) complete with zero safety fallbacks, and predicted and actual ride times agree within a few seconds. The neural driver tracks the path about as closely as the expert (mean cross-track 0.016–0.025 m vs 0.013–0.021 m) but steers less smoothly: 11.1–23.0 steering sign changes per km vs 8.9–12.1 for the classical controller.
+
+Current `docs/results.md` summary: 4 of 5 rides completed by the neural driver with 0 fallbacks (classical: 5 of 5); late request correctly declined (would return 5 min late). The one fallback is a stall 81 m short of the stop on State Street on the one-way ride; the classical controller finished that leg.
+
+## Built this week vs before
+
+- **This week (Utah Hard Tech Week, Oct 26–28, 2026):** everything in this repo: the OpenStreetMap world pipeline, the 3D scene, the driver stack, the neural policy and its training pipeline, the ride UI and the results scripts.
+- **Before:** the Veylo waitlist and the owner pilot app. They are not in this repo.
+
+## Limitations
+
+- No perception: the car knows the map and its own position exactly. No cameras, lidar or sensor noise.
+- No other vehicles, pedestrians or traffic lights.
+- Flat ground; no elevation.
+- Passengers and ride requests are simulated.
+- The neural policy learns from the classical expert, so it cannot drive better than the expert.
+- The neural driver steers less smoothly than the expert (more steering sign changes per km).
+
+## Run locally
+
+Needs Node.js.
+
+```bash
+npm install
 ```
-.
-├── AGENTS.md              # Index: overview, rule-file table, agent workflow, universal rules
-├── CLAUDE.md              # Points Claude Code at AGENTS.md
-├── .claude/settings.json  # Enables the plugins below for everyone who clones
-├── brief/
-│   ├── pick-a-bounty.md   # Research, data check, skill scoring, red flags
-│   └── brief.md           # Fill in at kickoff: problem, rubric, scope, demo script
-├── plans/
-│   ├── 00-general.md      # Phases, parallelism, blocking work, requirements list
-│   └── phase-template.md  # Copy per phase
-├── prompts/               # Sample prompts for each step, in order
-└── rules/
-    ├── hackathon.md       # HACK — scope, testing stance, demo polish, last mile
-    ├── ai.md              # AI — AI is a component, not the architecture
-    ├── typescript.md      # CMT, TS, PKG, ERR, file organization, shared types
-    ├── angular.md         # ANG, MAT
-    ├── scss.md            # SCSS, theme variables
-    ├── ui.md              # UI — cards, page headers, forms, side panels
-    ├── firebase.md        # FB — Cloud Functions
-    └── git.md             # GIT — commits, PRs
+
+```bash
+npm run dev
 ```
 
-## Per-project swaps
-
-- `AGENTS.md` — Project Overview (a few lines only)
-- `rules/typescript.md` — Firestore namespace (`ProductName.Firestore...`)
-- `rules/ui.md` — global class prefix (`app-`)
-- `rules/scss.md` — theme colors
-- Delete rule files you won't use (e.g., `firebase.md` for a frontend-only build) and remove their rows from the table in `AGENTS.md`.
-
-## Claude Code plugins & skills
-
-`.claude/settings.json` enables these plugins from the official marketplace (`anthropics/claude-plugins-official`), so Claude Code offers to install them when you open the repo. These are the plugins I use on every hackathon build:
-
-| Plugin | What it's for |
-|--------|---------------|
-| `superpowers` | Process skills for the whole build — brainstorming, systematic debugging, parallel agents, verification before claiming done |
-| `frontend-design` | The UI refinement pass — two to three hours after the demo path works, so it doesn't look like a template (`prompts/07-ui-polish.md`) |
-| `code-review` | Quick review pass before merging or pitching |
-
-Install manually if needed:
-
-```
-/plugin install superpowers@claude-plugins-official
-/plugin install frontend-design@claude-plugins-official
-/plugin install code-review@claude-plugins-official
+```bash
+npm run build
 ```
 
-### How the agent should use them (enforced in `AGENTS.md` → `[AGT-##]`)
+Checks:
 
-- **Use:** `superpowers:brainstorming` to scope features, `superpowers:systematic-debugging` for bugs, `superpowers:dispatching-parallel-agents` to split independent work across subagents, `superpowers:verification-before-completion` before saying something works.
-- **Don't use:** `superpowers:subagent-driven-development` — it reviews every task with extra agents and takes much longer. Subagents are for parallelism, not ceremony.
-- **Skip:** `superpowers:test-driven-development` — no tests written for coverage during a hackathon (`[HACK-08]`). Tests that already exist stay.
+```bash
+npm run typecheck
+```
 
-## Stack variants
+```bash
+npx tsx scripts/driver-check.ts
+```
 
-- **Tailwind instead of Material/SCSS**: drop `scss.md` and the `MAT` section, then add your Tailwind conventions as `rules/tailwind.md`.
-- **Signals**: flip `[ANG-03]` in `rules/angular.md` to "Use signals for reactive state (`signal()`, `computed()`, `effect()`)".
+```bash
+npm run ride-check
+```
 
-## Adding rules
+Both include the lane-discipline checks from `scripts/lane-audit.ts`.
 
-- Use the `[CATEGORY-##]` format so rules can be referenced in reviews ("violates `[TS-05]`").
-- Put a new category in its own file and add a row to the table in `AGENTS.md` saying when to load it.
-- Keep `AGENTS.md` itself short. If something only applies to some tasks, it belongs in `rules/`.
+```bash
+npm run eval-policy
+```
 
-## Say hi
+```bash
+npm run results
+```
 
-Used the kit? Tell me how it went or ask questions on Instagram: [instagram.com/juaninvests](https://instagram.com/juaninvests)
+Retrain the neural driver (needs Python 3; creates `.venv` and installs PyTorch from `training/requirements.txt`, then runs round 0, two DAgger rounds and the evaluation):
+
+```bash
+npm run train-driver
+```
+
+Rebuild the world from the committed OSM data (works offline):
+
+```bash
+npm run build-world
+```
+
+Refresh the raw OSM data (needs network):
+
+```bash
+npm run fetch-osm -- data/osm
+```
+
+## Data and license
+
+Map data © OpenStreetMap contributors, ODbL ([openstreetmap.org/copyright](https://www.openstreetmap.org/copyright)).
+
+Code: MIT, see [`LICENSE`](LICENSE).
