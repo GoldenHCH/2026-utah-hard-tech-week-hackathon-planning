@@ -49,3 +49,5 @@ __pycache__/
 /data/raw/
 /data/traces/
 /data/training/
+.vercel
+.env*
