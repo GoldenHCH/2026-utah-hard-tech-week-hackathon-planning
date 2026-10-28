@@ -6,7 +6,7 @@ import { DemoScenario } from './integration/demo-scenario';
 import type { DemoStep } from './integration/demo-scenario';
 import { createNeuralPolicy, validateDrivingPolicyModel } from './autonomy/learned/policy';
 import { RideSimulation } from './integration/ride-simulation';
-import type { IRideSnapshot } from './integration/ride-simulation';
+import type { IRideSnapshot, TimeScale } from './integration/ride-simulation';
 import { describeRoadLocation, pickRoadLocation, roadLocationAtNode } from './integration/world-to-road-graph';
 import type { CarState, LandmarkKind, Point } from './simulation/types';
 import { loadWorld } from './simulation/world';
@@ -35,6 +35,7 @@ const busyMessageMilliseconds = 3000;
 const carBusyMessage = 'Car is on a trip.';
 const demoBusyMessage = 'Demo is running. Press Reset to pick your own ride.';
 const drivingPolicyModelUrl = '/models/driving-policy.json';
+const demoTimeScale: TimeScale = 20;
 const firstRideDemoSteps: readonly DemoStep[] = ['first-request', 'first-ride', 'advancing-clock'];
 
 function landmarkStop(world: World, simulation: RideSimulation, kind: LandmarkKind): IRideStop {
@@ -122,6 +123,14 @@ async function bootstrap(): Promise<void> {
     demoPins: 'none',
   };
   let renderer: WorldRendererHandle | null = null;
+  let timeScaleBeforeDemo: TimeScale | null = null;
+
+  const restoreTimeScale = (): void => {
+    if (timeScaleBeforeDemo !== null) {
+      simulation.setTimeScale(timeScaleBeforeDemo);
+      timeScaleBeforeDemo = null;
+    }
+  };
 
   const setPins = (pickup: IRideStop | null, dropoff: IRideStop | null): void => {
     state.pickup = pickup;
@@ -229,6 +238,7 @@ async function bootstrap(): Promise<void> {
     },
     onReset: () => {
       demo.stop();
+      restoreTimeScale();
       simulation.reset();
       renderer?.overlay.clear();
       state.pickup = null;
@@ -241,6 +251,13 @@ async function bootstrap(): Promise<void> {
       renderer?.setCameraMode('topdown');
     },
     onRunDemo: () => {
+      timeScaleBeforeDemo ??= simulation.getTimeScale();
+      simulation.setTimeScale(demoTimeScale);
+
+      if (neuralAvailable) {
+        simulation.setDriverKind('neural');
+      }
+
       demo.start();
       state.showDecision = true;
       state.showDemoSummary = true;
@@ -263,6 +280,10 @@ async function bootstrap(): Promise<void> {
 
     if (demo.isRunning()) {
       demo.update();
+    }
+
+    if (!demo.isRunning()) {
+      restoreTimeScale();
     }
 
     syncDemoPins();
