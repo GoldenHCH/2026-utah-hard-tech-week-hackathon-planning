@@ -5,7 +5,7 @@ import { createBuildingMesh } from './buildings';
 import { applyCarStateToMesh, createCarMesh, setCarHaloVisible } from './car';
 import { createGraphOverlay } from './graph-overlay';
 import type { Hud } from './hud';
-import { createLandmarkLabels } from './landmarks';
+import { createLandmarkLabels, keepLandmarkLabelsInView } from './landmarks';
 import { createRideOverlay } from './ride-overlay';
 import type { RideOverlay } from './ride-overlay';
 import { attachGroundPicker } from './ground-picker';
@@ -126,6 +126,7 @@ export function startWorldRenderer({
     const activeCamera = cameraRig.activeCamera;
     renderer.render(scene, activeCamera);
     labelRenderer.render(scene, activeCamera);
+    keepLandmarkLabelsInView(labelRenderer.domElement);
 
     framesSinceReport++;
     const elapsedSinceReport = frameTime - lastReportTime;
