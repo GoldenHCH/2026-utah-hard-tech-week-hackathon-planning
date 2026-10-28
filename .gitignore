@@ -39,3 +39,12 @@ yarn-error.log*
 /node_modules/
 /dist/
 .claude/launch.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Personal machine logs and downloaded traces
+/data/raw/
+/data/traces/
