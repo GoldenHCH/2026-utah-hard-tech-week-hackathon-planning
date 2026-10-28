@@ -39,6 +39,8 @@ export function buildRoadGraph(world: World): IRoadGraph {
     speedLimitMps: speedLimitMpsByHighway[edge.highway],
     name: edge.name,
     isOneWay: edge.oppositeEdgeId === undefined,
+    lanes: edge.lanes,
+    width: edge.width,
   }));
   const graph: IRoadGraph = {
     nodes: world.data.nodes.map((node) => ({ id: String(node.id), x: node.x, y: node.y })),

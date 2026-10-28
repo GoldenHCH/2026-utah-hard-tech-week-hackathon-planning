@@ -1,4 +1,7 @@
 import { readFileSync } from 'node:fs';
+import { buildTripLanePath } from '../src/autonomy/path';
+import { planTrip } from '../src/autonomy/planner';
+import type { IEdgeLanePlan, IRoadLocation } from '../src/autonomy/types';
 import { DemoScenario } from '../src/integration/demo-scenario';
 import { RideSimulation } from '../src/integration/ride-simulation';
 import type { IRideSnapshot } from '../src/integration/ride-simulation';
@@ -10,6 +13,8 @@ import {
 } from '../src/integration/world-to-road-graph';
 import type { Point, WorldData } from '../src/simulation/types';
 import { World } from '../src/simulation/world';
+import { auditLaneDiscipline, describeLaneAudit, dividerAllowanceMeters, laneCenterToleranceMeters } from './lane-audit';
+import type { ILaneAudit } from './lane-audit';
 
 interface ICheckRow {
   name: string;
@@ -17,7 +22,16 @@ interface ICheckRow {
   details: string;
 }
 
+interface ILaneRide {
+  label: string;
+  audit: ILaneAudit;
+  crossTrackMeanMeters: number;
+  crossTrackMaxMeters: number;
+}
+
 const realStepSeconds = 1 / 60;
+const demoLandmarkStandoffMeters = 8;
+const laneRideCrossTrackMeanLimitMeters = 0.05;
 const demoTimeScale = 20;
 const maxSimulatedSeconds = 20 * 60;
 const worldPath = new URL('../public/data/slc-world.json', import.meta.url);
@@ -153,6 +167,82 @@ function checkPlainRide(world: World): void {
   record('Trail recorded', snapshot.trail.length > 100, `${snapshot.trail.length} points`);
 }
 
+function planLegLanes(world: World, legs: [IRoadLocation, IRoadLocation][]): IEdgeLanePlan[] {
+  const graph = buildRoadGraph(world);
+
+  return legs.flatMap(([from, to]) => {
+    const trip = planTrip(graph, from, to);
+
+    return trip.kind === 'found' ? buildTripLanePath(graph, trip).lanePlans : [];
+  });
+}
+
+function driveLaneRide(world: World, label: string, pickup: IRoadLocation | null, destination: IRoadLocation): ILaneRide {
+  const simulation = new RideSimulation(world, { timeScale: demoTimeScale });
+  const home = simulation.getSnapshot().home;
+  const pickupLocation = pickup ?? home;
+  simulation.requestRide(pickupLocation, destination);
+  runUntil(simulation, (snapshot) => snapshot.state === 'PARKED_AT_OWNER', maxSimulatedSeconds);
+  const snapshot = simulation.getSnapshot();
+  const plans = planLegLanes(world, [
+    [home, pickupLocation],
+    [pickupLocation, destination],
+    [destination, home],
+  ]);
+  const positions = snapshot.trail.map(([x, y]) => ({ x, y }));
+  const audit = auditLaneDiscipline(buildRoadGraph(world), plans, positions);
+  console.log(`  ${label}: ${describeLaneAudit(audit)}`);
+  [...audit.rightTurns.misses, ...audit.leftTurns.misses].forEach((miss) => console.log(`    miss: ${miss}`));
+
+  return {
+    label,
+    audit,
+    crossTrackMeanMeters: snapshot.telemetry.crossTrackMeanMeters,
+    crossTrackMaxMeters: snapshot.telemetry.crossTrackMaxMeters,
+  };
+}
+
+function checkLaneDiscipline(world: World): void {
+  console.log('\nLane discipline (car trail vs. rendered lanes):');
+  const venue = roadLocationAtNode(world, world.landmark('venue').nodeId);
+  const demoVenue = roadLocationAtNode(world, world.landmark('venue').nodeId, demoLandmarkStandoffMeters);
+  const demoAirport = roadLocationAtNode(world, world.landmark('airport').nodeId, demoLandmarkStandoffMeters);
+  const rides = [
+    driveLaneRide(world, 'plain ride home -> venue -> home', null, venue),
+    driveLaneRide(world, 'demo ride airport -> venue -> home', demoAirport, demoVenue),
+  ];
+  const evaluatedMeters = rides.reduce((sum, ride) => sum + ride.audit.evaluatedMeters, 0);
+  const worstCenter = Math.max(...rides.map((ride) => ride.audit.maxCenterDeviationMeters));
+  const offCenterMeters = rides.reduce((sum, ride) => sum + ride.audit.offCenterMeters, 0);
+  const worstDivider = Math.max(...rides.map((ride) => ride.audit.worstDividerMetersOnEdge));
+  const dividerTotal = rides.reduce((sum, ride) => sum + ride.audit.dividerMetersTotal, 0);
+  const rightCorrect = rides.reduce((sum, ride) => sum + ride.audit.rightTurns.correct, 0);
+  const rightTotal = rides.reduce((sum, ride) => sum + ride.audit.rightTurns.total, 0);
+  const leftCorrect = rides.reduce((sum, ride) => sum + ride.audit.leftTurns.correct, 0);
+  const leftTotal = rides.reduce((sum, ride) => sum + ride.audit.leftTurns.total, 0);
+  const crossTrackDetails = rides
+    .map((ride) => `${ride.label.split(' ')[0]} mean ${ride.crossTrackMeanMeters.toFixed(3)} m max ${ride.crossTrackMaxMeters.toFixed(3)} m`)
+    .join(', ');
+
+  record(
+    'Car stays on lane centers',
+    evaluatedMeters > 1000 && offCenterMeters === 0,
+    `${evaluatedMeters.toFixed(0)} m checked, worst ${worstCenter.toFixed(2)} m from a lane center (limit ${laneCenterToleranceMeters} m), ${offCenterMeters.toFixed(1)} m off`,
+  );
+  record(
+    'Car stays off lane dividers',
+    worstDivider <= dividerAllowanceMeters,
+    `${dividerTotal.toFixed(1)} m within 0.3 m of a divider in total, worst edge ${worstDivider.toFixed(1)} m (limit ${dividerAllowanceMeters} m)`,
+  );
+  record('Right turns start from the rightmost lane', rightTotal > 0 && rightCorrect === rightTotal, `${rightCorrect}/${rightTotal} turns`);
+  record('Left turns start from the leftmost lane', leftTotal > 0 && leftCorrect === leftTotal, `${leftCorrect}/${leftTotal} turns`);
+  record(
+    'Lane-aware rides track the path',
+    rides.every((ride) => ride.crossTrackMeanMeters <= laneRideCrossTrackMeanLimitMeters && ride.crossTrackMaxMeters < 4),
+    crossTrackDetails,
+  );
+}
+
 function checkClockJump(world: World): void {
   const simulation = new RideSimulation(world);
   const before = simulation.getSnapshot().window.nowSeconds;
@@ -228,6 +318,7 @@ function main(): void {
   checkGraph(world);
   checkPicking(world);
   checkPlainRide(world);
+  checkLaneDiscipline(world);
   checkClockJump(world);
   checkDemo(world);
 

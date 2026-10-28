@@ -18,6 +18,31 @@ export interface IRoadEdge {
   speedLimitMps: number;
   name: string;
   isOneWay: boolean;
+  lanes?: number;
+  width?: number;
+}
+
+export type LaneTurn = 'left' | 'right' | 'straight' | 'u-turn' | 'end';
+
+export type LaneStrategy = 'turn-lanes' | 'curbside' | 'inner-lanes' | 'legacy';
+
+export interface ILaneKeyframe {
+  distanceAlongEdgeMeters: number;
+  offsetMeters: number;
+}
+
+export interface ILaneChangeWindow {
+  fromDistanceMeters: number;
+  toDistanceMeters: number;
+}
+
+export interface IEdgeLanePlan {
+  edgeId: string;
+  fromDistanceMeters: number;
+  toDistanceMeters: number;
+  laneOffsetsMeters: number[];
+  turn: LaneTurn;
+  keyframes: ILaneKeyframe[];
 }
 
 export interface IRoadGraph {
@@ -80,6 +105,12 @@ export interface IPathPoint {
 export interface IDrivablePath {
   points: IPathPoint[];
   totalLengthMeters: number;
+}
+
+export interface ILanePath {
+  path: IDrivablePath;
+  lanePlans: IEdgeLanePlan[];
+  strategy: LaneStrategy;
 }
 
 export interface ISpeedProfile {
