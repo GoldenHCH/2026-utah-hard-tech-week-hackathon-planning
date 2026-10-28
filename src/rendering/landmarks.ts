@@ -55,14 +55,25 @@ export function keepLandmarkLabelsInView(labelLayer: HTMLElement): void {
     const shiftX = clampBetween(rect.left, left, right - rect.width) - rect.left;
     let shiftY = clampBetween(rect.top, top, bottom - rect.height) - rect.top;
 
-    for (const other of placed) {
-      const overlapsHorizontally = rect.left + shiftX < other.right && rect.right + shiftX > other.left;
-      const overlapsVertically = rect.top + shiftY < other.bottom && rect.bottom + shiftY > other.top;
+    for (let pass = 0; pass <= placed.length; pass++) {
+      const other = placed.find(
+        (candidate) =>
+          rect.left + shiftX < candidate.right &&
+          rect.right + shiftX > candidate.left &&
+          rect.top + shiftY < candidate.bottom &&
+          rect.bottom + shiftY > candidate.top,
+      );
 
-      if (overlapsHorizontally && overlapsVertically) {
-        shiftY = other.bottom + LABEL_STACK_GAP - rect.top;
+      if (!other) {
+        break;
       }
+
+      const belowShiftY = other.bottom + LABEL_STACK_GAP - rect.top;
+      shiftY =
+        rect.bottom + belowShiftY <= bottom ? belowShiftY : other.top - LABEL_STACK_GAP - rect.bottom;
     }
+
+    shiftY = clampBetween(rect.top + shiftY, top, bottom - rect.height) - rect.top;
 
     placed.push({
       left: rect.left + shiftX,
