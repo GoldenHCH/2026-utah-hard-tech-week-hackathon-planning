@@ -2,9 +2,7 @@
 
 ## Project Overview
 
-<!-- Replace this section at kickoff. Keep it to a few lines — details live in brief/. -->
-
-**[Product Name]** is an Angular 21+ (standalone components), Angular Material, SCSS application backed by Firebase Cloud Functions (TypeScript) and Firestore, built for **[Hackathon Name]**.
+**Veylo** — a browser 3D simulation of a privately owned car driving itself on real downtown Salt Lake City streets during its owner's idle window, then returning home on time. Built for the **Utah Hard Tech Week Hackathon** (Nucleus / Startup State bounty, judging Wed, Oct 28, 2026). Vite + TypeScript + Three.js, static, no backend. The simulation (`src/simulation/`, `src/rendering/`) is kept separate from the driver (`src/autonomy/`).
 
 **Key files:**
 - `brief/brief.md` — challenge, judging rubric, required features, demo script. Read it before touching any feature.
@@ -26,14 +24,12 @@ Rules use the format `[CATEGORY-##]`. **Read only the files relevant to your tas
 |------|-----------|------------|
 | `rules/hackathon.md` | HACK | Always — scope, speed, testing stance, last mile |
 | `rules/ai.md` | AI | Any feature that calls a model, or deciding where AI belongs |
-| `rules/typescript.md` | CMT, TS, PKG, ERR, file organization, shared types | Any TypeScript work |
-| `rules/angular.md` | ANG, MAT | Frontend components or templates |
-| `rules/scss.md` | SCSS, theme variables | Styling work |
-| `rules/ui.md` | UI, cards, page headers, forms, side panels | UI components or patterns |
-| `rules/firebase.md` | FB | Cloud Functions or Firestore |
+| `rules/typescript.md` | CMT, TS, PKG, ERR, file organization, shared types | Any TypeScript work — the whole app |
+| `rules/ui.md` | UI, cards, page headers, forms, side panels | The ride panel and telemetry HUD (ignore Angular-specific parts) |
+| `rules/angular.md`, `rules/scss.md`, `rules/firebase.md` | ANG, MAT, SCSS, FB | Not used in this build |
 | `rules/git.md` | GIT | Commits or PRs |
 
-**Example**: a Cloud Function task → read `rules/hackathon.md` + `rules/typescript.md` + `rules/firebase.md`. Skip the rest.
+**Example**: a driver or simulation task → read `rules/hackathon.md` + `rules/typescript.md`. Skip the rest.
 
 ---
 
