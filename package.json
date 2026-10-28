@@ -10,7 +10,10 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "fetch-osm": "tsx scripts/fetch-osm.ts",
     "build-world": "tsx scripts/build-world.ts",
-    "ride-check": "tsx scripts/ride-check.ts"
+    "ride-check": "tsx scripts/ride-check.ts",
+    "record-driving": "tsx scripts/record-driving.ts",
+    "train-driver": "bash scripts/train-driver.sh",
+    "eval-policy": "tsx scripts/eval-policy.ts"
   },
   "dependencies": {
     "three": "0.186.1"
