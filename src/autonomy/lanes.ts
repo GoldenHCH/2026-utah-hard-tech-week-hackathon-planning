@@ -7,6 +7,11 @@ interface IRouteStep {
   toOffset: number;
 }
 
+interface IStepGroup {
+  steps: IRouteStep[];
+  holdOffset: number | null;
+}
+
 interface IRouteTransition {
   fromMeters: number;
   toMeters: number;
@@ -45,6 +50,10 @@ const straightTransitionMeters = 50;
 const stepMergeMeters = 60;
 const turnClearanceMeters = 15;
 const routeEndClearanceMeters = 5;
+const holdSearchStepMeters = 0.125;
+const stepPaddingMeters = 10;
+const minimumStepEaseMeters = 8;
+const holdDividerClearanceMeters = 0.5;
 const terminalReachMeters = 10;
 
 export function travelLaneOffsets(edge: IRoadEdge, fallbackOffsetMeters: number = defaultLaneOffsetMeters): number[] {
@@ -114,7 +123,7 @@ export function planEdgeLanes(
   const mergeTargets = moveMergesOffShortEdges(firstPass, laneSets, turns, spanLengths, exitTargets);
   const plans = mergeTargets === exitTargets ? firstPass : planLanePass(edges, laneSets, spans, turns, mergeTargets);
 
-  return smoothStraightSteps(plans, turns);
+  return smoothStraightSteps(edges, plans, turns);
 }
 
 function planLanePass(
@@ -248,6 +257,16 @@ export function laneOffsetAt(plan: IEdgeLanePlan, distanceAlongEdgeMeters: numbe
   return keyframes[keyframes.length - 1]?.offsetMeters ?? first.offsetMeters;
 }
 
+export function laneBlendWindows(plan: IEdgeLanePlan): ILaneChangeWindow[] {
+  return plan.keyframes.flatMap((keyframe, index) => {
+    const next = plan.keyframes[index + 1];
+
+    return keyframe.easeFromShare !== undefined && next
+      ? [{ fromDistanceMeters: keyframe.distanceAlongEdgeMeters, toDistanceMeters: next.distanceAlongEdgeMeters }]
+      : [];
+  });
+}
+
 export function laneChangeWindows(plan: IEdgeLanePlan): ILaneChangeWindow[] {
   const windows: ILaneChangeWindow[] = [];
 
@@ -255,7 +274,7 @@ export function laneChangeWindows(plan: IEdgeLanePlan): ILaneChangeWindow[] {
     const before = plan.keyframes[i - 1];
     const after = plan.keyframes[i];
 
-    if (before && after && (Math.abs(after.offsetMeters - before.offsetMeters) > sameOffsetMeters || before.easeFromShare !== undefined)) {
+    if (before && after && Math.abs(after.offsetMeters - before.offsetMeters) > sameOffsetMeters) {
       windows.push({ fromDistanceMeters: before.distanceAlongEdgeMeters, toDistanceMeters: after.distanceAlongEdgeMeters });
     }
   }
@@ -269,7 +288,7 @@ function smoothstep(share: number): number {
   return clamped * clamped * (3 - 2 * clamped);
 }
 
-function smoothStraightSteps(plans: IEdgeLanePlan[], turns: LaneTurn[]): IEdgeLanePlan[] {
+function smoothStraightSteps(edges: IRoadEdge[], plans: IEdgeLanePlan[], turns: LaneTurn[]): IEdgeLanePlan[] {
   const routeStarts: number[] = [];
   let routeLength = 0;
 
@@ -284,6 +303,7 @@ function smoothStraightSteps(plans: IEdgeLanePlan[], turns: LaneTurn[]): IEdgeLa
     [Number.NEGATIVE_INFINITY, routeEndClearanceMeters],
     [routeLength - routeEndClearanceMeters, Number.POSITIVE_INFINITY],
   ];
+  const turnBlocked: [number, number][] = [];
   const steps: IRouteStep[] = [];
 
   plans.forEach((plan, planIndex) => {
@@ -298,7 +318,7 @@ function smoothStraightSteps(plans: IEdgeLanePlan[], turns: LaneTurn[]): IEdgeLa
     }
 
     if (turns[planIndex] !== 'straight') {
-      blocked.push([junctionAt - turnClearanceMeters, junctionAt + turnClearanceMeters]);
+      turnBlocked.push([junctionAt - turnClearanceMeters, junctionAt + turnClearanceMeters]);
 
       return;
     }
@@ -311,7 +331,28 @@ function smoothStraightSteps(plans: IEdgeLanePlan[], turns: LaneTurn[]): IEdgeLa
     }
   });
 
-  const transitions = planStepTransitions(groupSteps(steps, blocked), blocked);
+  const coveredEdges = (fromMeters: number, toMeters: number): IRoadEdge[] =>
+    edges.filter((_, edgeIndex) => {
+      const start = routeStarts[edgeIndex] ?? 0;
+      const plan = plans[edgeIndex];
+      const end = start + (plan ? plan.toDistanceMeters - plan.fromDistanceMeters : 0);
+
+      return start >= fromMeters - 1e-6 && end <= toMeters + 1e-6;
+    });
+  const allBlocked = [...blocked, ...turnBlocked];
+  const groups = groupSteps(steps, allBlocked).flatMap((group): IStepGroup[] => {
+    const first = group[0];
+    const last = group[group.length - 1];
+
+    if (!first || !last || isMonotone(group)) {
+      return [{ steps: group, holdOffset: null }];
+    }
+
+    const holdOffset = chooseHoldOffset(coveredEdges(first.atMeters, last.atMeters), first.fromOffset, last.toOffset);
+
+    return holdOffset === null ? group.map((step) => ({ steps: [step], holdOffset: null })) : [{ steps: group, holdOffset }];
+  });
+  const transitions = planStepTransitions(groups, allBlocked, blocked);
 
   return plans.map((plan, planIndex) =>
     transitions.reduce((current, transition) => applyTransition(current, transition, toRoute(planIndex, plan.fromDistanceMeters)), plan),
@@ -344,38 +385,84 @@ function groupSteps(steps: IRouteStep[], blocked: [number, number][]): IRouteSte
   return groups;
 }
 
-function planStepTransitions(groups: IRouteStep[][], blocked: [number, number][]): IRouteTransition[] {
+function isMonotone(group: IRouteStep[]): boolean {
+  const direction = Math.sign((group[0]?.toOffset ?? 0) - (group[0]?.fromOffset ?? 0));
+
+  return group.every((step) => Math.sign(step.toOffset - step.fromOffset) === direction);
+}
+
+function chooseHoldOffset(heldEdges: IRoadEdge[], fromOffset: number, toOffset: number): number | null {
+  const centers = heldEdges.flatMap((edge) => travelLaneOffsets(edge));
+  const dividers = heldEdges.flatMap((edge) => laneDividerOffsets(edge));
+  const lowest = Math.min(fromOffset, toOffset, ...centers);
+  const highest = Math.max(fromOffset, toOffset, ...centers);
+  let best: { offset: number; score: number } | null = null;
+
+  for (let offset = lowest; offset <= highest + 1e-9; offset += holdSearchStepMeters) {
+    if (dividers.some((divider) => Math.abs(divider - offset) < holdDividerClearanceMeters)) {
+      continue;
+    }
+
+    const score =
+      Math.max(0, ...heldEdges.map((edge) => Math.min(...travelLaneOffsets(edge).map((center) => Math.abs(center - offset))))) +
+      1e-3 * Math.abs(offset - (fromOffset + toOffset) / 2);
+
+    if (!best || score < best.score) {
+      best = { offset, score };
+    }
+  }
+
+  return best?.offset ?? null;
+}
+
+function planStepTransitions(
+  groups: IStepGroup[],
+  blocked: [number, number][],
+  hardBlocked: [number, number][],
+): IRouteTransition[] {
   return groups.flatMap((group, groupIndex) => {
-    const first = group[0];
-    const last = group[group.length - 1];
+    const first = group.steps[0];
+    const last = group.steps[group.steps.length - 1];
 
     if (!first || !last) {
       return [];
     }
 
-    const previousEnd = groups[groupIndex - 1]?.at(-1)?.atMeters ?? Number.NEGATIVE_INFINITY;
-    const nextStart = groups[groupIndex + 1]?.[0]?.atMeters ?? Number.POSITIVE_INFINITY;
-    const roomBefore = Math.max(
-      0,
-      Math.min(
-        (first.atMeters - previousEnd) / 2,
-        ...blocked.map(([start, end]) => (start <= first.atMeters ? Math.max(0, first.atMeters - end) : Number.POSITIVE_INFINITY)),
+    const previousEnd = groups[groupIndex - 1]?.steps.at(-1)?.atMeters ?? Number.NEGATIVE_INFINITY;
+    const nextStart = groups[groupIndex + 1]?.steps[0]?.atMeters ?? Number.POSITIVE_INFINITY;
+    const roomWithin = (limits: [number, number][]): [number, number] => [
+      Math.max(
+        0,
+        Math.min(
+          (first.atMeters - previousEnd) / 2,
+          ...limits.map(([start, end]) => (start <= first.atMeters ? Math.max(0, first.atMeters - end) : Number.POSITIVE_INFINITY)),
+        ),
       ),
-    );
-    const roomAfter = Math.max(
-      0,
-      Math.min(
-        (nextStart - last.atMeters) / 2,
-        ...blocked.map(([start, end]) => (end >= last.atMeters ? Math.max(0, start - last.atMeters) : Number.POSITIVE_INFINITY)),
+      Math.max(
+        0,
+        Math.min(
+          (nextStart - last.atMeters) / 2,
+          ...limits.map(([start, end]) => (end >= last.atMeters ? Math.max(0, start - last.atMeters) : Number.POSITIVE_INFINITY)),
+        ),
       ),
-    );
+    ];
+    const clearRoom = roomWithin(blocked);
+    const [roomBefore, roomAfter] =
+      clearRoom[0] + clearRoom[1] + last.atMeters - first.atMeters < minimumStepEaseMeters ? roomWithin(hardBlocked) : clearRoom;
+    if (group.holdOffset !== null) {
+      return holdTransitions(first, last, group.holdOffset, roomBefore, roomAfter);
+    }
+
     const shift = last.toOffset - first.fromOffset;
     const extraMeters = Math.max(
       0,
       laneShiftMeters(first.fromOffset, last.toOffset, straightTransitionMeters) - (last.atMeters - first.atMeters),
     );
-    const afterMeters = Math.min(roomAfter, extraMeters - Math.min(roomBefore, extraMeters / 2));
-    const beforeMeters = Math.min(roomBefore, extraMeters - afterMeters);
+    const afterMeters = Math.max(
+      Math.min(roomAfter, extraMeters - Math.min(roomBefore, extraMeters / 2)),
+      Math.min(roomAfter, stepPaddingMeters),
+    );
+    const beforeMeters = Math.max(Math.min(roomBefore, extraMeters - afterMeters), Math.min(roomBefore, stepPaddingMeters));
 
     return [
       {
@@ -386,6 +473,28 @@ function planStepTransitions(groups: IRouteStep[][], blocked: [number, number][]
       },
     ];
   });
+}
+
+function holdTransitions(
+  first: IRouteStep,
+  last: IRouteStep,
+  holdOffset: number,
+  roomBefore: number,
+  roomAfter: number,
+): IRouteTransition[] {
+  const halfGap = (last.atMeters - first.atMeters) / 2;
+  const rampIn = laneShiftMeters(first.fromOffset, holdOffset, straightTransitionMeters);
+  const rampOut = laneShiftMeters(holdOffset, last.toOffset, straightTransitionMeters);
+  const inAfter = Math.min(halfGap, rampIn / 2);
+  const inBefore = Math.min(roomBefore, rampIn - inAfter);
+  const outBefore = Math.min(halfGap, rampOut / 2);
+  const outAfter = Math.min(roomAfter, rampOut - outBefore);
+
+  return [
+    { fromMeters: first.atMeters - inBefore, toMeters: first.atMeters + inAfter, fromOffset: first.fromOffset, toOffset: holdOffset },
+    { fromMeters: first.atMeters + inAfter, toMeters: last.atMeters - outBefore, fromOffset: holdOffset, toOffset: holdOffset },
+    { fromMeters: last.atMeters - outBefore, toMeters: last.atMeters + outAfter, fromOffset: holdOffset, toOffset: last.toOffset },
+  ];
 }
 
 function applyTransition(plan: IEdgeLanePlan, transition: IRouteTransition, planRouteStart: number): IEdgeLanePlan {

@@ -377,9 +377,7 @@ function laneCutDistances(lanePlan: IEdgeLanePlan, protectedDistances: number[])
 
   return cuts
     .filter(
-      (cut) =>
-        lanePlan.keyframes.some((keyframe) => keyframe.distanceAlongEdgeMeters === cut) ||
-        protectedDistances.every((distance) => Math.abs(cut - distance) >= junctionFilletRoomMeters),
+      (cut) => protectedDistances.every((distance) => Math.abs(cut - distance) >= junctionFilletRoomMeters),
     )
     .sort((first, second) => first - second);
 }

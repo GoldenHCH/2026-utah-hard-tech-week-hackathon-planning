@@ -1,5 +1,5 @@
 import { computeControl } from '../src/autonomy/controller';
-import { laneChangeWindows, laneDividerOffsets, travelLaneOffsets } from '../src/autonomy/lanes';
+import { laneChangeWindows, laneDividerOffsets, laneOffsetAt, travelLaneOffsets } from '../src/autonomy/lanes';
 import { buildDrivablePath, buildLanePath, defaultPathBuildOptions } from '../src/autonomy/path';
 import { planRoute, planTrip } from '../src/autonomy/planner';
 import { RideDriver } from '../src/autonomy/ride';
@@ -873,6 +873,50 @@ function main(): void {
       'No lane change inside junctions on a 10 m connector',
       changesOnConnector === 0 && result.maxCrossTrackMeters < 1 && result.finalDistanceMeters <= 2,
       `${lanePath.strategy} | connector between a left and a right turn: ${changesOnConnector} lane changes, held at ${connectorOffset.toFixed(2)} m | ` +
+        `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | stop ${result.finalDistanceMeters.toFixed(2)} m from end`,
+    );
+  });
+
+  safely('Short wider segment between narrow ones stays off its dividers', () => {
+    const segmentEdges: IRoadEdge[] = [
+      { ...makeEdge('W-1', 'w0', 'w1', [{ x: 0, y: 0 }, { x: 200, y: 0 }], true), lanes: 2, width: 7 },
+      { ...makeEdge('W-2', 'w1', 'w2', [{ x: 200, y: 0 }, { x: 240, y: 0 }], true), lanes: 3, width: 10.5 },
+      { ...makeEdge('W-3', 'w2', 'w3', [{ x: 240, y: 0 }, { x: 440, y: 0 }], true), lanes: 2, width: 7 },
+    ];
+    const segmentGraph = graphFromEdges(segmentEdges);
+    const lanePath = buildLanePath(segmentGraph, ['W-1', 'W-2', 'W-3'], { startDistanceMeters: 20, endDistanceMeters: 180 });
+    const result = drivePath(lanePath.path, checkDt);
+    const audit = auditLaneDiscipline(segmentGraph, lanePath.lanePlans, result.positions);
+    record(
+      'Short wider segment between narrow ones stays off its dividers',
+      audit.worstDividerMetersOnEdge <= 3 && audit.offCenterMeters === 0 && result.maxCrossTrackMeters < 0.5,
+      `${lanePath.strategy} | divider < 0.3 m: ${audit.dividerMetersTotal.toFixed(1)} m, worst edge ${audit.worstDividerMetersOnEdge.toFixed(1)} m | ` +
+        `worst ${audit.maxCenterDeviationMeters.toFixed(2)} m from a lane center | CTE max ${result.maxCrossTrackMeters.toFixed(3)} m`,
+    );
+  });
+
+  safely('Lane step between two short edges has no jump', () => {
+    const stepEdges: IRoadEdge[] = [
+      { ...makeEdge('S-east', 's0', 's1', [{ x: 0, y: 0 }, { x: 200, y: 0 }], true), lanes: 2, width: 7 },
+      { ...makeEdge('S-north-1', 's1', 's2', [{ x: 200, y: 0 }, { x: 200, y: 6 }], true), lanes: 2, width: 7 },
+      { ...makeEdge('S-north-2', 's2', 's3', [{ x: 200, y: 6 }, { x: 200, y: 12 }], true), lanes: 3, width: 10.5 },
+      { ...makeEdge('S-west', 's3', 's4', [{ x: 200, y: 12 }, { x: 0, y: 12 }], true), lanes: 2, width: 7 },
+    ];
+    const lanePath = buildLanePath(graphFromEdges(stepEdges), ['S-east', 'S-north-1', 'S-north-2', 'S-west'], {
+      startDistanceMeters: 20,
+      endDistanceMeters: 180,
+    });
+    const firstShort = lanePath.lanePlans[1];
+    const secondShort = lanePath.lanePlans[2];
+    const jumpMeters =
+      firstShort && secondShort
+        ? Math.abs(laneOffsetAt(firstShort, firstShort.toDistanceMeters) - laneOffsetAt(secondShort, secondShort.fromDistanceMeters))
+        : Number.NaN;
+    const result = drivePath(lanePath.path, checkDt);
+    record(
+      'Lane step between two short edges has no jump',
+      jumpMeters < 0.05 && result.maxCrossTrackMeters < 1.5 && result.finalDistanceMeters <= 2,
+      `${lanePath.strategy} | offset jump at the node ${jumpMeters.toFixed(3)} m (1.750 m before the fix) | 12 m U-turn connector | ` +
         `CTE mean ${result.meanCrossTrackMeters.toFixed(3)} m max ${result.maxCrossTrackMeters.toFixed(3)} m | stop ${result.finalDistanceMeters.toFixed(2)} m from end`,
     );
   });
