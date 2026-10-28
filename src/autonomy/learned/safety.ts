@@ -1,9 +1,35 @@
+import { headingErrorAtProjection } from './features';
+import type { IControlOutput, IDrivablePath, IVehicleParameters } from '../types';
 import type { ControlPolicy, ISafeguardedPolicy, ISafetyFallbackEvent, ISafetyMonitorOptions } from './types';
 
 export const defaultSafetyMonitorOptions: ISafetyMonitorOptions = {
   maxCrossTrackErrorMeters: 1.5,
   maxHeadingErrorRadians: (25 * Math.PI) / 180,
 };
+
+const commandTolerance = 1e-6;
+const degreesPerRadian = 180 / Math.PI;
+
+function describeCommandProblem(output: IControlOutput, vehicleParameters: IVehicleParameters): string | null {
+  const { steeringAngle, acceleration } = output.command;
+
+  if (!Number.isFinite(steeringAngle) || !Number.isFinite(acceleration)) {
+    return `non-finite command (steer ${steeringAngle}, accel ${acceleration})`;
+  }
+
+  if (Math.abs(steeringAngle) > vehicleParameters.maxSteeringAngle + commandTolerance) {
+    return `steering out of range ${(steeringAngle * degreesPerRadian).toFixed(1)}°`;
+  }
+
+  if (
+    acceleration > vehicleParameters.maxAcceleration + commandTolerance ||
+    acceleration < -vehicleParameters.maxBrakeDeceleration - commandTolerance
+  ) {
+    return `acceleration out of range ${acceleration.toFixed(2)} m/s²`;
+  }
+
+  return null;
+}
 
 export function createSafeguardedPolicy(
   candidate: ControlPolicy,
@@ -12,15 +38,64 @@ export function createSafeguardedPolicy(
 ): ISafeguardedPolicy {
   const options: ISafetyMonitorOptions = { ...defaultSafetyMonitorOptions, ...overrides };
   const events: ISafetyFallbackEvent[] = [];
-  void fallback;
-  void options;
+  let currentPath: IDrivablePath | null = null;
+  let fallbackActive = false;
+
+  const policy: ControlPolicy = (vehicle, path, profile, tracking, vehicleParameters) => {
+    if (path !== currentPath) {
+      currentPath = path;
+      fallbackActive = false;
+    }
+
+    if (fallbackActive) {
+      return fallback(vehicle, path, profile, tracking, vehicleParameters);
+    }
+
+    const output = candidate(vehicle, path, profile, tracking, vehicleParameters);
+
+    if (path.points.length < 2) {
+      return output;
+    }
+
+    const headingErrorRadians = headingErrorAtProjection(vehicle, path, {
+      nearestIndex: output.tracking.nearestIndex,
+      distanceAlongPathMeters: output.distanceAlongPathMeters,
+      crossTrackErrorMeters: output.crossTrackErrorMeters,
+    });
+    const reason =
+      describeCommandProblem(output, vehicleParameters) ??
+      (Math.abs(output.crossTrackErrorMeters) > options.maxCrossTrackErrorMeters
+        ? `cross-track ${Math.abs(output.crossTrackErrorMeters).toFixed(2)} m`
+        : Math.abs(headingErrorRadians) > options.maxHeadingErrorRadians
+          ? `heading error ${(Math.abs(headingErrorRadians) * degreesPerRadian).toFixed(1)}°`
+          : null);
+
+    if (reason === null) {
+      return output;
+    }
+
+    fallbackActive = true;
+    const event: ISafetyFallbackEvent = {
+      reason,
+      streetName: options.locateStreetName?.({ x: vehicle.x, y: vehicle.y }) ?? 'unknown street',
+      crossTrackErrorMeters: output.crossTrackErrorMeters,
+      headingErrorRadians,
+      distanceAlongPathMeters: output.distanceAlongPathMeters,
+    };
+    events.push(event);
+    options.onFallback?.({ ...event });
+
+    return fallback(vehicle, path, profile, tracking, vehicleParameters);
+  };
 
   return {
-    policy: candidate,
+    policy,
     getEvents: (): ISafetyFallbackEvent[] => events.map((event) => ({ ...event })),
-    isFallbackActive: (): boolean => false,
+    isFallbackActive: (): boolean => fallbackActive,
     reset: (): void => {
       events.length = 0;
+      fallbackActive = false;
+      currentPath = null;
     },
   };
 }
