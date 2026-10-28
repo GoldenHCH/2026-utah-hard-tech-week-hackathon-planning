@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "fetch-osm": "tsx scripts/fetch-osm.ts",
-    "build-world": "tsx scripts/build-world.ts"
+    "build-world": "tsx scripts/build-world.ts",
+    "ride-check": "tsx scripts/ride-check.ts"
   },
   "dependencies": {
     "three": "0.186.1"
