@@ -11,6 +11,9 @@ import type { RideOverlay } from './ride-overlay';
 import { attachGroundPicker } from './ground-picker';
 import { createRoadNetwork } from './roads';
 import { createSceneContext } from './scene';
+import { createTrafficLightRenderer } from './traffic-lights';
+import { createVehicleFleetRenderer } from './vehicles/fleet';
+import type { NpcVehicleRenderState, TrafficLightRenderState } from './vehicles/types';
 
 const KEY_TO_CAMERA_MODE: Record<string, CameraMode> = {
   Digit1: 'orbit',
@@ -22,17 +25,29 @@ const KEY_TO_CAMERA_MODE: Record<string, CameraMode> = {
 };
 
 const MAXIMUM_FRAME_DELTA_SECONDS = 0.1;
+const NO_NPC_VEHICLES: readonly NpcVehicleRenderState[] = [];
+const NO_TRAFFIC_LIGHTS: readonly TrafficLightRenderState[] = [];
 
 export interface WorldRendererOptions {
   readonly world: WorldData;
   readonly carState: CarState;
   readonly hud: Hud;
+  readonly getNpcVehicles?: () => readonly NpcVehicleRenderState[];
+  readonly getTrafficLights?: () => readonly TrafficLightRenderState[];
   readonly onGroundTap?: (point: Point) => void;
   readonly onFrame?: (deltaSeconds: number) => void;
 }
 
+export interface RenderFrameStats {
+  readonly drawCalls: number;
+  readonly triangles: number;
+  readonly trafficUpdateMilliseconds: number;
+  readonly renderMilliseconds: number;
+}
+
 export interface WorldRendererHandle {
   readonly overlay: RideOverlay;
+  getFrameStats(): RenderFrameStats;
   setCameraMode(mode: CameraMode): void;
   getCameraMode(): CameraMode;
 }
@@ -41,6 +56,8 @@ export function startWorldRenderer({
   world,
   carState,
   hud,
+  getNpcVehicles,
+  getTrafficLights,
   onGroundTap,
   onFrame,
 }: WorldRendererOptions): WorldRendererHandle {
@@ -54,6 +71,23 @@ export function startWorldRenderer({
   const carMesh = createCarMesh();
   applyCarStateToMesh(carMesh, carState);
   scene.add(carMesh);
+
+  const fleet = createVehicleFleetRenderer();
+  const trafficLights = createTrafficLightRenderer();
+  scene.add(fleet.group, trafficLights.group);
+  void fleet.ready.catch((error: unknown) => {
+    console.error('NPC fleet failed to load.', error);
+  });
+
+  if (!getNpcVehicles) {
+    void fleet.ready.then(() => fleet.update(NO_NPC_VEHICLES));
+  }
+
+  if (!getTrafficLights) {
+    trafficLights.update(NO_TRAFFIC_LIGHTS);
+  }
+
+  hud.setNpcCount(0);
 
   const graphOverlay = createGraphOverlay(world);
   scene.add(graphOverlay);
@@ -114,6 +148,7 @@ export function startWorldRenderer({
   let previousFrameTime: number | null = null;
   let framesSinceReport = 0;
   let lastReportTime = performance.now();
+  let frameStats: RenderFrameStats = { drawCalls: 0, triangles: 0, trafficUpdateMilliseconds: 0, renderMilliseconds: 0 };
 
   renderer.setAnimationLoop((frameTime: number) => {
     const deltaSeconds =
@@ -121,11 +156,30 @@ export function startWorldRenderer({
     previousFrameTime = frameTime;
 
     onFrame?.(deltaSeconds);
+    const trafficStartedAt = performance.now();
+
+    if (getNpcVehicles) {
+      const npcVehicles = getNpcVehicles();
+      fleet.update(npcVehicles);
+      hud.setNpcCount(npcVehicles.length);
+    }
+
+    if (getTrafficLights) {
+      trafficLights.update(getTrafficLights());
+    }
+
+    const renderStartedAt = performance.now();
     applyCarStateToMesh(carMesh, carState);
     cameraRig.update(deltaSeconds, carState);
     const activeCamera = cameraRig.activeCamera;
     renderer.render(scene, activeCamera);
     labelRenderer.render(scene, activeCamera);
+    frameStats = {
+      drawCalls: renderer.info.render.calls,
+      triangles: renderer.info.render.triangles,
+      trafficUpdateMilliseconds: renderStartedAt - trafficStartedAt,
+      renderMilliseconds: performance.now() - renderStartedAt,
+    };
     keepLandmarkLabelsInView(labelRenderer.domElement);
 
     framesSinceReport++;
@@ -139,6 +193,7 @@ export function startWorldRenderer({
 
   return {
     overlay,
+    getFrameStats: () => frameStats,
     setCameraMode,
     getCameraMode: () => cameraRig.currentMode,
   };
