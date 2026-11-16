@@ -4,7 +4,7 @@ import { sceneXFromWorld, sceneZFromWorld } from '../coordinates';
 import { baysPerTile, floorsPerTile, hashUnit, isLandmark, patternFor, planBuilding, readAppearanceHints } from './appearance';
 import type { BuildingPlan } from './appearance';
 import type { RoofClutterPiece } from './clutter';
-import { clipToHalfPlane, orientedBox, pointInFootprint, polygonCentroid } from './footprint';
+import { clipToHalfPlane, orientedBox, pointInFootprint, polygonCentroid, signedArea } from './footprint';
 
 const wallBaseShade = 0.62;
 const wallTopShade = 1;
@@ -12,6 +12,8 @@ const roofEaveShade = 0.94;
 const clutterCap = 3000;
 const minimumParapetSpan = 1.2;
 const maximumParapetEdges = 12;
+const parentHideCoverage = 0.9;
+const coverageSamplesPerSide = 64;
 const tankShare = 0.35;
 
 interface Corner {
@@ -190,17 +192,17 @@ export function assembleBuildings(buildings: readonly Building[]): AssembledBuil
 }
 
 function hiddenBuildingIds(buildings: readonly Building[]): Set<number> {
-  const partsByParent = new Map<string, number[]>();
+  const partsByParent = new Map<string, Building[]>();
 
   for (const building of buildings) {
     const parent = readAppearanceHints(building).partOf;
 
-    if (parent === null || parent === String(building.id)) {
+    if (parent === null || parent === String(building.id) || !drawableFootprint(building.footprint)) {
       continue;
     }
 
     const parts = partsByParent.get(parent) ?? [];
-    parts.push(building.id);
+    parts.push(building);
     partsByParent.set(parent, parts);
   }
 
@@ -213,15 +215,53 @@ function hiddenBuildingIds(buildings: readonly Building[]): Set<number> {
       continue;
     }
 
-    if (isLandmark(building)) {
-      parts.forEach((part) => hidden.add(part));
+    if (!isLandmark(building) && partCoverage(building.footprint, parts) >= parentHideCoverage) {
+      hidden.add(building.id);
       continue;
     }
 
-    hidden.add(building.id);
+    parts.forEach((part) => hidden.add(part.id));
   }
 
   return hidden;
+}
+
+function drawableFootprint(footprint: readonly Point[]): boolean {
+  return footprint.length >= 3 && Math.abs(signedArea(footprint)) >= 1;
+}
+
+function partCoverage(footprint: readonly Point[], parts: readonly Building[]): number {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (const point of footprint) {
+    minX = Math.min(minX, point[0]);
+    maxX = Math.max(maxX, point[0]);
+    minY = Math.min(minY, point[1]);
+    maxY = Math.max(maxY, point[1]);
+  }
+
+  const step = Math.max(Math.max(maxX - minX, maxY - minY) / coverageSamplesPerSide, 0.25);
+  let inside = 0;
+  let covered = 0;
+
+  for (let x = minX + step / 2; x < maxX; x += step) {
+    for (let y = minY + step / 2; y < maxY; y += step) {
+      if (!pointInFootprint(footprint, x, y)) {
+        continue;
+      }
+
+      inside += 1;
+
+      if (parts.some((part) => pointInFootprint(part.footprint, x, y))) {
+        covered += 1;
+      }
+    }
+  }
+
+  return inside === 0 ? 0 : covered / inside;
 }
 
 function appendBuilding(buffers: BuildingBuffers, plan: BuildingPlan): void {
