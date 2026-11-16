@@ -1,5 +1,7 @@
-import { BoxGeometry, Group, Mesh, MeshBasicMaterial, MeshLambertMaterial, RingGeometry } from 'three';
+import { BoxGeometry, Color, DoubleSide, Group, Mesh, MeshBasicMaterial, MeshLambertMaterial, RingGeometry } from 'three';
 import type { CarState } from '../simulation/types';
+import { ROBOTAXI_COLOR_HEX, ROBOTAXI_MODEL_FILE, vehicleModelUrl } from './vehicles/catalog';
+import { loadBakedVehicle } from './vehicles/geometry';
 import { sceneXFromWorld, sceneZFromWorld } from './coordinates';
 
 export const CAR_LENGTH = 4.5;
@@ -7,21 +9,25 @@ export const CAR_WIDTH = 1.8;
 export const CAR_HEIGHT = 1.5;
 
 const HALO_NAME = 'car-halo';
+const PLACEHOLDER_NAME = 'car-placeholder';
 const BODY_HEIGHT = 0.8;
 const BODY_CLEARANCE = 0.15;
 const CABIN_HEIGHT = CAR_HEIGHT - BODY_HEIGHT - BODY_CLEARANCE;
+const ROBOTAXI_COLOR = new Color(ROBOTAXI_COLOR_HEX);
 
 export function createCarMesh(): Group {
   const car = new Group();
   car.name = 'car';
 
-  const body = new Mesh(new BoxGeometry(CAR_LENGTH, BODY_HEIGHT, CAR_WIDTH), new MeshLambertMaterial({ color: 0x14b8a6 }));
+  const body = new Mesh(new BoxGeometry(CAR_LENGTH, BODY_HEIGHT, CAR_WIDTH), new MeshLambertMaterial({ color: ROBOTAXI_COLOR_HEX }));
+  body.name = PLACEHOLDER_NAME;
   body.position.y = BODY_CLEARANCE + BODY_HEIGHT / 2;
 
   const cabin = new Mesh(
     new BoxGeometry(CAR_LENGTH * 0.52, CABIN_HEIGHT, CAR_WIDTH * 0.9),
     new MeshLambertMaterial({ color: 0x1f2933 }),
   );
+  cabin.name = PLACEHOLDER_NAME;
   cabin.position.set(-CAR_LENGTH * 0.06, BODY_CLEARANCE + BODY_HEIGHT + CABIN_HEIGHT / 2, 0);
 
   const halo = new Mesh(
@@ -33,6 +39,8 @@ export function createCarMesh(): Group {
   halo.name = HALO_NAME;
 
   car.add(body, cabin, halo);
+  void mountRobotaxi(car);
+
   return car;
 }
 
@@ -43,7 +51,42 @@ export function applyCarStateToMesh(car: Group, state: CarState): void {
 
 export function setCarHaloVisible(car: Group, visible: boolean): void {
   const halo = car.getObjectByName(HALO_NAME);
+
   if (halo) {
     halo.visible = visible;
+  }
+}
+
+async function mountRobotaxi(car: Group): Promise<void> {
+  try {
+    const geometry = await loadBakedVehicle(vehicleModelUrl(ROBOTAXI_MODEL_FILE), {
+      targetLength: CAR_LENGTH,
+      paintColor: ROBOTAXI_COLOR,
+    });
+    const model = new Mesh(geometry, new MeshLambertMaterial({ vertexColors: true, side: DoubleSide }));
+    model.name = 'car-model';
+    removePlaceholders(car);
+    car.add(model);
+  } catch (error) {
+    console.error('Robotaxi model failed to load; keeping the placeholder body.', error);
+  }
+}
+
+function removePlaceholders(car: Group): void {
+  const placeholders = car.children.filter((child) => child.name === PLACEHOLDER_NAME);
+
+  for (const placeholder of placeholders) {
+    car.remove(placeholder);
+
+    if (!(placeholder instanceof Mesh)) {
+      continue;
+    }
+
+    placeholder.geometry.dispose();
+    const material = placeholder.material;
+
+    if (!Array.isArray(material)) {
+      material.dispose();
+    }
   }
 }
