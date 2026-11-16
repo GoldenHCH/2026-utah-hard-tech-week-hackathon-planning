@@ -32,12 +32,8 @@ export const VEHICLE_COLOR_HEXES = [
   0x14b8a6,
 ] as const;
 
-interface ViteImportMeta extends ImportMeta {
-  readonly env?: { readonly BASE_URL?: string };
-}
-
 export function vehicleModelUrl(fileName: string): string {
-  const base = (import.meta as ViteImportMeta).env?.BASE_URL || '/';
+  const base = (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL || '/';
   const prefix = base.endsWith('/') ? base : `${base}/`;
 
   return `${prefix}${VEHICLE_MODEL_DIRECTORY}/${fileName}`;
