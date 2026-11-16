@@ -8,7 +8,8 @@ import { buildTripLanePath } from '../src/autonomy/path';
 import { planTrip } from '../src/autonomy/planner';
 import { defaultVehicleParameters } from '../src/autonomy/types';
 import type { IRoadLocation } from '../src/autonomy/types';
-import { describeRoadLocation } from '../src/integration/world-to-road-graph';
+import { RideSimulation } from '../src/integration/ride-simulation';
+import { describeRoadLocation, roadLocationAtNode } from '../src/integration/world-to-road-graph';
 import { laneCenterToleranceMeters } from './lane-audit';
 import type { ILaneAudit } from './lane-audit';
 import { buildDemoRide, loadSlcMap, planRideLegs, streetNameLocator } from './lib/driving-routes';
@@ -410,11 +411,109 @@ function main(): void {
     '',
     ...buildFailures(results),
     '',
+    ...buildTrafficSection(map, neural),
   ];
   const document = lines.join('\n');
   mkdirSync(dirname(options.outPath), { recursive: true });
   writeFileSync(options.outPath, document);
   console.log(document);
+}
+
+interface ITrafficRide {
+  name: string;
+  driverLabel: string;
+  completed: boolean;
+  predictedSeconds: number | null;
+  actualSeconds: number | null;
+  redStops: number;
+  leadStops: number;
+  yieldStops: number;
+  fallbacks: string[];
+}
+
+const trafficSeed = 7;
+const trafficVehicleCount = 80;
+const trafficTimeScale = 20;
+const trafficRideLimitSeconds = 45 * 60;
+
+function runTrafficRide(
+  map: ISlcMap,
+  name: string,
+  pickup: IRoadLocation,
+  destination: IRoadLocation,
+  neural: IControlPolicyDescriptor | null,
+): ITrafficRide {
+  const simulation = new RideSimulation(map.world, { timeScale: trafficTimeScale, traffic: { seed: trafficSeed, vehicleCount: trafficVehicleCount } });
+
+  if (neural) {
+    simulation.setNeuralDescriptor(neural);
+  }
+
+  const decision = simulation.requestRide(pickup, destination);
+  const stops = { red: 0, lead: 0, yield: 0 };
+  let previousCause: string | null = null;
+  let steps = 0;
+
+  while (decision.accepted && simulation.getSnapshot().state !== 'PARKED_AT_OWNER' && steps * tickSeconds < trafficRideLimitSeconds) {
+    simulation.advance(tickSeconds / trafficTimeScale);
+    steps += 1;
+    const snapshot = simulation.getSnapshot();
+    const governor = simulation.getGovernorState();
+    const cause = governor?.holding && snapshot.car.speed < 0.1 && snapshot.isDriving ? governor.cause : null;
+
+    if (cause !== previousCause && (cause === 'red' || cause === 'lead' || cause === 'yield')) {
+      stops[cause] += 1;
+    }
+
+    previousCause = cause;
+  }
+
+  const snapshot = simulation.getSnapshot();
+  const actual = snapshot.window.actualReturnAtSeconds;
+  const predicted = decision.predictedReturnAtSeconds;
+  const events = simulation.getDriverStatus();
+
+  return {
+    name,
+    driverLabel: snapshot.driver.label,
+    completed: snapshot.state === 'PARKED_AT_OWNER' && actual !== null,
+    predictedSeconds: predicted === null ? null : predicted - decision.decidedAtSeconds,
+    actualSeconds: actual === null ? null : actual - decision.decidedAtSeconds,
+    redStops: stops.red,
+    leadStops: stops.lead,
+    yieldStops: stops.yield,
+    fallbacks: events.lastFallback ? [`${events.fallbackCount} (last: ${events.lastFallback.reason} on ${events.lastFallback.streetName})`] : [],
+  };
+}
+
+function buildTrafficSection(map: ISlcMap, neural: IControlPolicyDescriptor): string[] {
+  const world = map.world;
+  const home = roadLocationAtNode(world, world.landmark('home').nodeId, 8);
+  const airport = roadLocationAtNode(world, world.landmark('airport').nodeId, 8);
+  const venue = roadLocationAtNode(world, world.landmark('venue').nodeId, 8);
+  const rides: ITrafficRide[] = [];
+
+  for (const descriptor of [neural, null]) {
+    console.log(`Driving with traffic: ${descriptor ? 'neural' : 'classical'}`);
+    rides.push(runTrafficRide(map, 'demo: airport -> Olympic venue', airport, venue, descriptor));
+    rides.push(runTrafficRide(map, 'plain: home -> Olympic venue', home, venue, descriptor));
+  }
+
+  const fallbackTotal = rides.reduce((sum, ride) => sum + (ride.fallbacks.length > 0 ? 1 : 0), 0);
+
+  return [
+    '## With traffic',
+    '',
+    `Same driver stack through \`RideSimulation\` with NPC traffic on (seed ${trafficSeed}, ${trafficVehicleCount} cars, fixed-time signals and stop signs), at ${trafficTimeScale}x with ${tickSeconds} s physics ticks. The traffic governor holds the car at red lights, stop signs, yields and behind other cars; predicted time includes the expected signal delay. Rides with a safety fallback: ${fallbackTotal} of ${rides.length}. Deeper checks (overlap, red entries, crossing yield): \`npm run integration-check\`.`,
+    '',
+    '| Ride | Driver | Completed | Trip predicted / actual (s) | Stops at red | Stops behind a car | Yield stops | Safety fallbacks |',
+    '|---|---|---|---|---|---|---|---|',
+    ...rides.map(
+      (ride) =>
+        `| ${ride.name} | ${ride.driverLabel} | ${ride.completed ? 'yes' : 'no'} | ${ride.predictedSeconds?.toFixed(0) ?? 'n/a'} / ${ride.actualSeconds?.toFixed(0) ?? 'n/a'} | ${ride.redStops} | ${ride.leadStops} | ${ride.yieldStops} | ${ride.fallbacks.length > 0 ? ride.fallbacks.join('; ') : '0'} |`,
+    ),
+    '',
+  ];
 }
 
 main();

@@ -13,7 +13,7 @@ Open on a phone or a laptop; no install.
 | Step | What the judge sees |
 |---|---|
 | 1. Request 1 | "Request 1: airport → Olympic venue. Accepted, back with N min to spare." Pickup is the "To SLC Airport" label at the west end of North Temple; drop-off is the Olympic venue (hypothetical) at the Delta Center. |
-| 2. The ride | The car leaves the owner's home, drives to the pickup, boards, drives to the venue and returns home, in chase camera at 20× time. The HUD shows speed, steering angle, cross-track error and predicted vs actual return time. |
+| 2. The ride | The car leaves the owner's home, drives to the pickup, boards, drives to the venue and returns home, in chase camera at 20× time, through simulated traffic: it stops at red lights and stop signs, queues behind other cars and yields at the unsignalised North Temple × 500 West crossing. The HUD shows speed, steering angle, cross-track error, predicted vs actual return time, FPS and the number of other cars. |
 | 3. Clock jump | "Back home N min before the owner needs the car." The clock skips to 3 minutes before the latest safe return (owner window 9:00–17:00, 5 min return buffer, so 16:52). |
 | 4. Request 2 | "Request 2: home → the airport." |
 | 5. Declined | "Request 2 declined: would return N min late. The owner's return time comes first." |
@@ -61,6 +61,13 @@ The simulation and the driver are separate. `src/simulation/` (world data, pure 
 - **Held-out routes:** six pickup/drop-off pairs are never used for training, and no training leg shares more than 2 road segments with a held-out passenger leg.
 - **Safety monitor (`src/autonomy/learned/safety.ts`):** the neural driver hands the rest of the leg to the classical controller if cross-track error exceeds 2.0 m, heading error exceeds 45°, the car stalls for 3 s short of the stop, or the command is out of range or not finite.
 
+### Traffic and the traffic governor
+
+- **Traffic (`src/simulation/traffic/`):** seeded NPC cars (80 on phones, 140 on desktops with 8+ cores; `?npcs=N` overrides it) drive lanes with an intelligent-driver car-following model, obey cycling signals (75 s cycle, 3 s yellow) and stop signs, take turns at junctions, and reserve the one unnoded crossing (North Temple over 500 West) so only one road uses it at a time. The robotaxi is fed in as an external vehicle every 0.1 s, so NPCs see and yield to it.
+- **Governor (`src/autonomy/traffic-governor.ts`):** wraps whichever driver is active (neural with safety monitor, or classical) and keeps its steering. It asks the traffic system what is ahead on the planned route (`lookAhead`: the next stop line and why, plus the lead vehicle) and clamps the acceleration to whatever is lowest: braking to stop the front bumper before a red light, stop sign, yield line or a crossing held by the other road; an IDM-style following term (2 m + 1.5 s gap) for the car ahead; at yellow it stops when it can do so at ≤ 4 m/s² and goes otherwise. The neural network is never retrained.
+- **Safety monitor:** a stop the governor asked for (red light, queue, yield) is an intentional stop and does not count as a stall, so it never triggers a fallback.
+- **Acceptance:** with traffic on, every signalised node on the planned route adds 0.5 × red share × cycle (about 21 s) and every stop sign 2 s to the predicted ride time (`src/autonomy/signal-delay.ts`). That is a deliberately pessimistic estimate; the car usually returns a few minutes earlier than predicted.
+
 ### Owner window
 
 - The car is available only inside the owner's window (default 9:00–17:00) and must be parked at home 5 minutes before it closes.
@@ -69,7 +76,7 @@ The simulation and the driver are separate. `src/simulation/` (world data, pure 
 
 ## Results
 
-`npm run eval-policy` drives full rides (home → pickup → drop-off → home) with both drivers on the demo route and six held-out routes and writes [`docs/ai-driver-results.md`](docs/ai-driver-results.md). `npm run results` drives five rides with each driver plus a declined late request and writes [`docs/results.md`](docs/results.md): route, length, A* planning time, cross-track error, lane-centre accuracy, predicted vs actual arrival, return margin, fallbacks and decision.
+`npm run eval-policy` drives full rides (home → pickup → drop-off → home) with both drivers on the demo route and six held-out routes and writes [`docs/ai-driver-results.md`](docs/ai-driver-results.md). `npm run integration-check` runs the plain ride, the full demo, a scripted crossing yield and a stop-sign ride in both driver modes with traffic on (seed 7, 80 NPCs) and checks that the robotaxi never overlaps another car, never crosses a stop line on red, makes a real stop at stop signs, never shares the virtual crossing with the other road, triggers no safety fallbacks and returns no later than predicted. `npm run results` drives five rides with each driver plus a declined late request and writes [`docs/results.md`](docs/results.md): route, length, A* planning time, cross-track error, lane-centre accuracy, predicted vs actual arrival, return margin, fallbacks and decision.
 
 In the current AI driver table, all 14 runs (7 routes × 2 drivers) complete with zero safety fallbacks, and predicted and actual ride times agree within a few seconds. The neural driver tracks the path about as closely as the expert (mean cross-track 0.016–0.025 m vs 0.013–0.021 m) but steers less smoothly: 11.1–23.0 steering sign changes per km vs 8.9–12.1 for the classical controller.
 
@@ -83,7 +90,10 @@ Current `docs/results.md` summary: 4 of 5 rides completed by the neural driver w
 ## Limitations
 
 - No perception: the car knows the map and its own position exactly. No cameras, lidar or sensor noise.
-- No other vehicles, pedestrians or traffic lights.
+- Other vehicles, traffic lights and stop signs are simulated (seeded NPC traffic, fixed-time signals). There are still no pedestrians, cyclists or parked cars, and NPCs never misbehave.
+- The car still has no perception: it reads the traffic system's ground truth (stop lines, signal phases, the car ahead) instead of seeing them.
+- Signal timing is fixed-time and identical across the city; the acceptance check adds an average signal wait per light rather than predicting the actual phases.
+- `npm run results` and `npm run eval-policy` still drive without traffic so their numbers stay comparable; `npm run integration-check` covers the traffic-on case.
 - Flat ground; no elevation.
 - Passengers and ride requests are simulated.
 - The neural policy learns from the classical expert, so it cannot drive better than the expert.
@@ -109,6 +119,12 @@ Checks:
 
 ```bash
 npm run typecheck
+```
+
+```bash
+npm run traffic-check
+npm run integration-check
+npx tsx scripts/signal-delay-check.ts
 ```
 
 ```bash
