@@ -2,6 +2,7 @@ import { clamp, poseWithOffset, sampleCenterline, wrapAngle } from './lanes';
 import type { EdgeGeometry, NodeGeometry, RoadNetwork } from './lanes';
 import { buildJunctionGeometry, holdRearDistance, touchingEdgeIndices, undirectedRoadCount } from './junctions';
 import type { JunctionGeometry } from './junctions';
+import type { IntersectionControl, WorldData } from '../types';
 import type { SignalHeadState, SignalPhase } from './types';
 
 export type ApproachKind = 'signals' | 'stop' | 'yield' | 'none';
@@ -52,12 +53,6 @@ export interface SignalSystem {
   junctions: JunctionGeometry;
 }
 
-interface IntersectionHint {
-  nodeId: number;
-  control: 'signals' | 'stop' | 'yield' | 'none';
-  source?: string;
-}
-
 const majorHighways = new Set(['primary', 'secondary', 'tertiary']);
 const highwayRank: Record<string, number> = { primary: 4, secondary: 3, tertiary: 2, unclassified: 1, residential: 0 };
 const defaultCycleSeconds = 75;
@@ -102,13 +97,13 @@ export function phaseAt(clock: SignalClock, group: 0 | 1, timeSeconds: number): 
 
 export function buildSignalSystem(
   network: RoadNetwork,
-  intersections: readonly IntersectionHint[] | undefined,
+  intersections: readonly IntersectionControl[] | undefined,
   cycleSeconds: number,
   yellowSeconds: number,
   names?: readonly string[],
   prebuilt?: JunctionGeometry,
 ): SignalSystem {
-  const hints = new Map<number, IntersectionHint['control']>();
+  const hints = new Map<number, IntersectionControl['control']>();
 
   if (intersections) {
     for (const hint of intersections) {
@@ -217,20 +212,14 @@ export function buildSignalSystem(
   return { controls, clocks, intersections: intersectionsRuntime, heads, signalNodes, junctions };
 }
 
-export function readIntersectionHints(data: object): readonly IntersectionHint[] | undefined {
-  const record = data as { intersections?: readonly IntersectionHint[] };
-
-  if (!Array.isArray(record.intersections)) {
-    return undefined;
-  }
-
-  return record.intersections;
+export function readIntersectionHints(data: WorldData): readonly IntersectionControl[] | undefined {
+  return data.intersections;
 }
 
 function resolveApproachKinds(
   network: RoadNetwork,
   node: NodeGeometry,
-  hint: IntersectionHint['control'] | undefined,
+  hint: IntersectionControl['control'] | undefined,
   names: readonly string[] | undefined,
 ): Map<number, ApproachKind> {
   const result = new Map<number, ApproachKind>();

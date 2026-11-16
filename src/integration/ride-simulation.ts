@@ -6,8 +6,11 @@ import type { DriverKind, IControlPolicyDescriptor, IDriverStatus, ISafeguardedP
 import { RideDriver } from '../autonomy/ride';
 import type { IRideDecision, ITimelineEntry, RideState } from '../autonomy/ride';
 import type { IRoadGraph, IRoadLocation } from '../autonomy/types';
+import { createTrafficSystem } from '../simulation/traffic';
+import type { TrafficSystem } from '../simulation/traffic';
 import type { CarState, Point } from '../simulation/types';
 import type { World } from '../simulation/world';
+import { RobotaxiTrafficLink } from './traffic-link';
 import { buildRoadGraph, carStateFromVehicle, roadLocationAtNode } from './world-to-road-graph';
 
 export type TimeScale = 1 | 5 | 20;
@@ -48,7 +51,13 @@ export interface IRideSnapshot {
   driver: IDriverStatus;
 }
 
+export interface IRideTrafficOptions {
+  seed: number;
+  vehicleCount: number;
+}
+
 export interface IRideSimulationOptions {
+  traffic?: IRideTrafficOptions;
   windowOpensAtSeconds: number;
   windowClosesAtSeconds: number;
   startClockSeconds: number;
@@ -67,6 +76,7 @@ export const defaultRideSimulationOptions: IRideSimulationOptions = {
 };
 
 const physicsStepSeconds = 0.02;
+const trafficStepSeconds = 0.1;
 const maxRealDeltaSeconds = 2;
 const idleClockStepSeconds = 1;
 const settleTickLimit = 1000;
@@ -83,6 +93,9 @@ export class RideSimulation {
   private readonly graph: IRoadGraph;
   private readonly options: IRideSimulationOptions;
   private readonly home: IRoadLocation;
+  private readonly traffic: TrafficSystem | null;
+  private readonly trafficLink: RobotaxiTrafficLink | null;
+  private trafficAccumulatorSeconds = 0;
   private driver: RideDriver;
   private neuralDescriptor: IControlPolicyDescriptor | null = null;
   private selectedDriverKind: DriverKind = 'classical';
@@ -108,6 +121,8 @@ export class RideSimulation {
     this.options = { ...defaultRideSimulationOptions, ...options };
     this.home = roadLocationAtNode(world, world.landmark('home').nodeId, homeStandoffMeters);
     this.timeScale = this.options.timeScale;
+    this.traffic = this.options.traffic ? createTrafficSystem(world, this.options.traffic) : null;
+    this.trafficLink = this.traffic ? new RobotaxiTrafficLink(world, this.traffic) : null;
     this.driver = this.createDriver();
     this.restoreStartClock();
   }
@@ -118,6 +133,10 @@ export class RideSimulation {
 
   public getGraph(): IRoadGraph {
     return this.graph;
+  }
+
+  public getTraffic(): TrafficSystem | null {
+    return this.traffic;
   }
 
   public getTimeScale(): TimeScale {
@@ -201,6 +220,8 @@ export class RideSimulation {
 
   public reset(): void {
     this.driver = this.createDriver();
+    this.traffic?.reset();
+    this.trafficAccumulatorSeconds = 0;
     this.accumulatorSeconds = 0;
     this.rideCounter = 0;
     this.routeLengthMeters = 0;
@@ -307,7 +328,24 @@ export class RideSimulation {
     return clockAdvanceStates.includes(this.driver.getState());
   }
 
+  private stepTraffic(dtSeconds: number): void {
+    if (!this.traffic || !this.trafficLink) {
+      return;
+    }
+
+    this.trafficAccumulatorSeconds += dtSeconds;
+
+    if (this.trafficAccumulatorSeconds < trafficStepSeconds - 1e-9) {
+      return;
+    }
+
+    const stepSeconds = this.trafficAccumulatorSeconds;
+    this.trafficAccumulatorSeconds = 0;
+    this.traffic.step(stepSeconds, [this.trafficLink.externalVehicle(this.driver.getVehicle())]);
+  }
+
   private stepPhysics(dtSeconds: number): void {
+    this.stepTraffic(dtSeconds);
     const wasDriving = drivingStates.includes(this.driver.getState());
     const tick = this.driver.tick(dtSeconds);
 
