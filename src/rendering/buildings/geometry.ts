@@ -1,15 +1,18 @@
 import { BufferGeometry, Float32BufferAttribute, ShapeUtils, Vector2 } from 'three';
 import type { Building, Point } from '../../simulation/types';
 import { sceneXFromWorld, sceneZFromWorld } from '../coordinates';
-import { baysPerTile, floorsPerTile, hashUnit, longestEdges, patternFor, planBuilding } from './appearance';
+import { baysPerTile, floorsPerTile, hashUnit, isLandmark, patternFor, planBuilding, readAppearanceHints } from './appearance';
 import type { BuildingPlan } from './appearance';
 import type { RoofClutterPiece } from './clutter';
-import { polygonCentroid, pointInFootprint } from './footprint';
+import { clipToHalfPlane, orientedBox, pointInFootprint, polygonCentroid } from './footprint';
 
 const wallBaseShade = 0.62;
 const wallTopShade = 1;
 const roofEaveShade = 0.94;
 const clutterCap = 3000;
+const minimumParapetSpan = 1.2;
+const maximumParapetEdges = 12;
+const tankShare = 0.35;
 
 interface Corner {
   x: number;
@@ -28,18 +31,37 @@ interface Corner {
 }
 
 interface ClutterGroup {
+  id: number;
   area: number;
-  pieces: RoofClutterPiece[];
+  parapets: RoofClutterPiece[];
+  hvac: RoofClutterPiece[];
+  tanks: RoofClutterPiece[];
+}
+
+export interface ClutterCounts {
+  qualifyingRoofs: number;
+  dressedRoofs: number;
+  parapets: number;
+  hvac: number;
+  tanks: number;
+}
+
+interface RoofPlane {
+  constant: number;
+  slopeX: number;
+  slopeY: number;
 }
 
 export interface AssembledBuildings {
   geometry: BufferGeometry;
   clutterPieces: RoofClutterPiece[];
+  clutterCounts: ClutterCounts;
   triangles: number;
   pitchedRoofCount: number;
   eastHouseCount: number;
   eastPitchedCount: number;
   landmarkCount: number;
+  hiddenCount: number;
 }
 
 class BuildingBuffers {
@@ -107,12 +129,19 @@ const downAxis: readonly [number, number, number] = [0, -1, 0];
 export function assembleBuildings(buildings: readonly Building[]): AssembledBuildings {
   const buffers = new BuildingBuffers();
   const groups: ClutterGroup[] = [];
+  const hiddenIds = hiddenBuildingIds(buildings);
   let pitchedRoofCount = 0;
   let eastHouseCount = 0;
   let eastPitchedCount = 0;
   let landmarkCount = 0;
+  let hiddenCount = 0;
 
   for (const building of buildings) {
+    if (hiddenIds.has(building.id)) {
+      hiddenCount += 1;
+      continue;
+    }
+
     const plan = planBuilding(building);
 
     if (!plan) {
@@ -137,52 +166,156 @@ export function assembleBuildings(buildings: readonly Building[]): AssembledBuil
       landmarkCount += 1;
     }
 
-    const pieces = clutterFor(building, plan);
+    const group = clutterFor(building, plan);
 
-    if (pieces.length > 0) {
-      groups.push({ area: plan.area, pieces });
+    if (group) {
+      groups.push(group);
     }
   }
 
-  groups.sort((first, second) => second.area - first.area);
+  groups.sort((first, second) => second.area - first.area || first.id - second.id);
+  const clutter = budgetClutter(groups);
 
   return {
     geometry: buffers.toGeometry(),
-    clutterPieces: zipClutter(groups),
+    clutterPieces: clutter.pieces,
+    clutterCounts: clutter.counts,
     triangles: buffers.triangles,
     pitchedRoofCount,
     eastHouseCount,
     eastPitchedCount,
     landmarkCount,
+    hiddenCount,
   };
 }
 
+function hiddenBuildingIds(buildings: readonly Building[]): Set<number> {
+  const partsByParent = new Map<string, number[]>();
+
+  for (const building of buildings) {
+    const parent = readAppearanceHints(building).partOf;
+
+    if (parent === null || parent === String(building.id)) {
+      continue;
+    }
+
+    const parts = partsByParent.get(parent) ?? [];
+    parts.push(building.id);
+    partsByParent.set(parent, parts);
+  }
+
+  const hidden = new Set<number>();
+
+  for (const building of buildings) {
+    const parts = partsByParent.get(String(building.id));
+
+    if (!parts) {
+      continue;
+    }
+
+    if (isLandmark(building)) {
+      parts.forEach((part) => hidden.add(part));
+      continue;
+    }
+
+    hidden.add(building.id);
+  }
+
+  return hidden;
+}
+
 function appendBuilding(buffers: BuildingBuffers, plan: BuildingPlan): void {
-  appendWalls(buffers, plan);
+  const planes = roofPlanes(plan);
+  appendWalls(buffers, plan, planes);
 
   if (plan.baseHeight > 0.4) {
     appendPlanarRoof(buffers, plan, plan.baseHeight, 'down', 0.38);
   }
 
-  if (plan.roofKind === 'flat') {
+  if (plan.roofKind === 'vault' || plan.roofKind === 'dome') {
+    appendVault(buffers, plan, plan.roofKind === 'vault' ? 8 : 4);
+    return;
+  }
+
+  if (planes.length === 0) {
     appendPlanarRoof(buffers, plan, plan.eaveHeight, 'up', 1);
     return;
   }
 
-  if (plan.roofKind === 'gabled' || plan.roofKind === 'hipped') {
-    appendQuadRoof(buffers, plan);
-    return;
-  }
-
-  if (plan.roofKind === 'pyramidal') {
-    appendPyramid(buffers, plan);
-    return;
-  }
-
-  appendVault(buffers, plan, plan.roofKind === 'vault' ? 8 : 4);
+  appendPlaneRoof(buffers, plan, planes);
 }
 
-function appendWalls(buffers: BuildingBuffers, plan: BuildingPlan): void {
+function roofPlanes(plan: BuildingPlan): RoofPlane[] {
+  if (plan.roofKind !== 'gabled' && plan.roofKind !== 'hipped' && plan.roofKind !== 'pyramidal') {
+    return [];
+  }
+
+  const box = orientedBox(plan.footprint);
+  const rise = plan.ridgeHeight - plan.eaveHeight;
+
+  if (!box || box.halfWidth < 0.5 || rise < 0.05) {
+    return [];
+  }
+
+  const acrossX = -box.alongY;
+  const acrossY = box.alongX;
+  const acrossSlope = rise / box.halfWidth;
+  const planes = [
+    boxPlane(box.centerX, box.centerY, acrossX, acrossY, box.halfWidth, acrossSlope, plan.eaveHeight),
+    boxPlane(box.centerX, box.centerY, -acrossX, -acrossY, box.halfWidth, acrossSlope, plan.eaveHeight),
+  ];
+
+  if (plan.roofKind === 'gabled') {
+    return planes;
+  }
+
+  const endSlope = plan.roofKind === 'pyramidal' ? rise / Math.max(box.halfLength, 0.5) : acrossSlope;
+  planes.push(
+    boxPlane(box.centerX, box.centerY, box.alongX, box.alongY, box.halfLength, endSlope, plan.eaveHeight),
+    boxPlane(box.centerX, box.centerY, -box.alongX, -box.alongY, box.halfLength, endSlope, plan.eaveHeight),
+  );
+
+  return planes;
+}
+
+function boxPlane(
+  centerX: number,
+  centerY: number,
+  directionX: number,
+  directionY: number,
+  halfExtent: number,
+  slope: number,
+  eave: number,
+): RoofPlane {
+  return {
+    constant: eave + slope * (halfExtent + centerX * directionX + centerY * directionY),
+    slopeX: -slope * directionX,
+    slopeY: -slope * directionY,
+  };
+}
+
+function planeHeight(plane: RoofPlane, point: Point): number {
+  return plane.constant + plane.slopeX * point[0] + plane.slopeY * point[1];
+}
+
+function roofHeightAt(plan: BuildingPlan, planes: readonly RoofPlane[], point: Point): number {
+  if (planes.length === 0) {
+    return plan.eaveHeight;
+  }
+
+  let lowest = Infinity;
+
+  for (const plane of planes) {
+    lowest = Math.min(lowest, planeHeight(plane, point));
+  }
+
+  return Math.min(Math.max(lowest, plan.eaveHeight), plan.ridgeHeight);
+}
+
+function appendWalls(buffers: BuildingBuffers, plan: BuildingPlan, planes: readonly RoofPlane[]): void {
+  const bottomV = elevationV(plan.baseHeight, plan.floorHeight) + plan.windowOffsetV;
+  let perimeterU = plan.windowOffsetU;
+
   for (let index = 0; index < plan.footprint.length; index += 1) {
     const start = plan.footprint[index];
     const end = plan.footprint[(index + 1) % plan.footprint.length];
@@ -198,23 +331,148 @@ function appendWalls(buffers: BuildingBuffers, plan: BuildingPlan): void {
       continue;
     }
 
-    const bottomV = elevationV(plan.baseHeight, plan.floorHeight);
-    const topV = elevationV(plan.eaveHeight, plan.floorHeight);
-    const spanU = wallU(length, plan.bayWidth);
-    buffers.addTriangle(
-      wallCorner(start, plan.baseHeight, 0, bottomV, plan, wallBaseShade),
-      wallCorner(end, plan.baseHeight, spanU, bottomV, plan, wallBaseShade),
-      wallCorner(end, plan.eaveHeight, spanU, topV, plan, wallTopShade),
-      'out',
-      outward,
-    );
-    buffers.addTriangle(
-      wallCorner(start, plan.baseHeight, 0, bottomV, plan, wallBaseShade),
-      wallCorner(end, plan.eaveHeight, spanU, topV, plan, wallTopShade),
-      wallCorner(start, plan.eaveHeight, 0, topV, plan, wallTopShade),
-      'out',
-      outward,
-    );
+    const breaks = roofBreaks(planes, start, end);
+
+    for (let piece = 0; piece < breaks.length - 1; piece += 1) {
+      const fromT = breaks[piece] ?? 0;
+      const toT = breaks[piece + 1] ?? 1;
+      const from = lerpPoint(start, end, fromT);
+      const to = lerpPoint(start, end, toT);
+      const fromTop = roofHeightAt(plan, planes, from);
+      const toTop = roofHeightAt(plan, planes, to);
+      const fromU = perimeterU + wallU(length * fromT, plan.bayWidth);
+      const toU = perimeterU + wallU(length * toT, plan.bayWidth);
+      const fromTopV = elevationV(fromTop, plan.floorHeight) + plan.windowOffsetV;
+      const toTopV = elevationV(toTop, plan.floorHeight) + plan.windowOffsetV;
+      buffers.addTriangle(
+        wallCorner(from, plan.baseHeight, fromU, bottomV, plan, wallBaseShade),
+        wallCorner(to, plan.baseHeight, toU, bottomV, plan, wallBaseShade),
+        wallCorner(to, toTop, toU, toTopV, plan, wallTopShade),
+        'out',
+        outward,
+      );
+      buffers.addTriangle(
+        wallCorner(from, plan.baseHeight, fromU, bottomV, plan, wallBaseShade),
+        wallCorner(to, toTop, toU, toTopV, plan, wallTopShade),
+        wallCorner(from, fromTop, fromU, fromTopV, plan, wallTopShade),
+        'out',
+        outward,
+      );
+    }
+
+    perimeterU += wallU(length, plan.bayWidth);
+  }
+}
+
+function roofBreaks(planes: readonly RoofPlane[], start: Point, end: Point): number[] {
+  const breaks = [0, 1];
+
+  for (let first = 0; first < planes.length; first += 1) {
+    for (let second = first + 1; second < planes.length; second += 1) {
+      const a = planes[first];
+      const b = planes[second];
+
+      if (!a || !b) {
+        continue;
+      }
+
+      const startGap = planeHeight(a, start) - planeHeight(b, start);
+      const endGap = planeHeight(a, end) - planeHeight(b, end);
+
+      if ((startGap < 0 && endGap > 0) || (startGap > 0 && endGap < 0)) {
+        const t = startGap / (startGap - endGap);
+
+        if (t > 1e-4 && t < 1 - 1e-4) {
+          breaks.push(t);
+        }
+      }
+    }
+  }
+
+  breaks.sort((first, second) => first - second);
+
+  return breaks.filter((value, index) => index === 0 || value - (breaks[index - 1] ?? 0) > 1e-5);
+}
+
+function lerpPoint(start: Point, end: Point, t: number): Point {
+  return [start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t];
+}
+
+function appendPlaneRoof(buffers: BuildingBuffers, plan: BuildingPlan, planes: readonly RoofPlane[]): void {
+  const contour = plan.footprint.map((point) => new Vector2(point[0], point[1]));
+  const triangles = ShapeUtils.triangulateShape(contour, []);
+
+  for (const triangle of triangles) {
+    const corners = triangle.map((index) => contour[index]);
+    const [first, second, third] = corners;
+
+    if (!first || !second || !third) {
+      continue;
+    }
+
+    const base: Point[] = [
+      [first.x, first.y],
+      [second.x, second.y],
+      [third.x, third.y],
+    ];
+
+    for (let active = 0; active < planes.length; active += 1) {
+      const plane = planes[active];
+
+      if (!plane) {
+        continue;
+      }
+
+      let region: Point[] = base;
+
+      for (let other = 0; other < planes.length && region.length >= 3; other += 1) {
+        const rival = planes[other];
+
+        if (other === active || !rival) {
+          continue;
+        }
+
+        region = clipToHalfPlane(
+          region,
+          plane.slopeX - rival.slopeX,
+          plane.slopeY - rival.slopeY,
+          plane.constant - rival.constant,
+        );
+      }
+
+      appendRoofFan(buffers, plan, region, plane);
+    }
+  }
+}
+
+function appendRoofFan(buffers: BuildingBuffers, plan: BuildingPlan, region: readonly Point[], plane: RoofPlane): void {
+  const anchor = region[0];
+
+  if (!anchor || region.length < 3) {
+    return;
+  }
+
+  const corner = (point: Point): Corner => {
+    const height = Math.min(Math.max(planeHeight(plane, point), plan.eaveHeight), plan.ridgeHeight);
+
+    return roofCorner(point, height, plan, shadeForHeight(height, plan));
+  };
+
+  for (let index = 1; index < region.length - 1; index += 1) {
+    const second = region[index];
+    const third = region[index + 1];
+
+    if (!second || !third) {
+      continue;
+    }
+
+    const doubled = (second[0] - anchor[0]) * (third[1] - anchor[1]) - (second[1] - anchor[1]) * (third[0] - anchor[0]);
+
+    if (Math.abs(doubled) < 1e-6) {
+      continue;
+    }
+
+    buffers.addTriangle(corner(anchor), corner(second), corner(third), 'up');
   }
 }
 
@@ -247,76 +505,6 @@ function appendPlanarRoof(buffers: BuildingBuffers, plan: BuildingPlan, height: 
     }
 
     buffers.addTriangle(a, b, c, facing);
-  }
-}
-
-function appendQuadRoof(buffers: BuildingBuffers, plan: BuildingPlan): void {
-  const first = plan.footprint[0];
-  const second = plan.footprint[1];
-  const third = plan.footprint[2];
-  const fourth = plan.footprint[3];
-
-  if (!first || !second || !third || !fourth) {
-    appendPyramid(buffers, plan);
-    return;
-  }
-
-  const longAxis = edgeLengthOf(first, second) + edgeLengthOf(third, fourth) >= edgeLengthOf(second, third) + edgeLengthOf(fourth, first);
-  const ridgeStart = longAxis ? midpoint(fourth, first) : midpoint(first, second);
-  const ridgeEnd = longAxis ? midpoint(second, third) : midpoint(third, fourth);
-  const gableSpan = longAxis
-    ? (edgeLengthOf(second, third) + edgeLengthOf(fourth, first)) / 2
-    : (edgeLengthOf(first, second) + edgeLengthOf(third, fourth)) / 2;
-  const inset = plan.roofKind === 'hipped' ? insetRidge(ridgeStart, ridgeEnd, gableSpan) : { start: ridgeStart, end: ridgeEnd };
-
-  if (!inset) {
-    appendPyramid(buffers, plan);
-    return;
-  }
-
-  const eave = plan.eaveHeight;
-  const ridge = plan.ridgeHeight;
-
-  if (longAxis) {
-    addRoofQuad(buffers, plan, first, second, inset.end, inset.start, eave, eave, ridge, ridge);
-    addRoofQuad(buffers, plan, third, fourth, inset.start, inset.end, eave, eave, ridge, ridge);
-
-    if (plan.roofKind === 'gabled') {
-      appendGable(buffers, plan, second, third, inset.end);
-      appendGable(buffers, plan, fourth, first, inset.start);
-      return;
-    }
-
-    addRoofTriangle(buffers, plan, second, third, inset.end, eave, eave, ridge);
-    addRoofTriangle(buffers, plan, fourth, first, inset.start, eave, eave, ridge);
-    return;
-  }
-
-  addRoofQuad(buffers, plan, second, third, inset.end, inset.start, eave, eave, ridge, ridge);
-  addRoofQuad(buffers, plan, fourth, first, inset.start, inset.end, eave, eave, ridge, ridge);
-
-  if (plan.roofKind === 'gabled') {
-    appendGable(buffers, plan, first, second, inset.start);
-    appendGable(buffers, plan, third, fourth, inset.end);
-    return;
-  }
-
-  addRoofTriangle(buffers, plan, first, second, inset.start, eave, eave, ridge);
-  addRoofTriangle(buffers, plan, third, fourth, inset.end, eave, eave, ridge);
-}
-
-function appendPyramid(buffers: BuildingBuffers, plan: BuildingPlan): void {
-  const apex = polygonCentroid(plan.footprint);
-
-  for (let index = 0; index < plan.footprint.length; index += 1) {
-    const start = plan.footprint[index];
-    const end = plan.footprint[(index + 1) % plan.footprint.length];
-
-    if (!start || !end) {
-      continue;
-    }
-
-    addRoofTriangle(buffers, plan, start, end, apex, plan.eaveHeight, plan.eaveHeight, plan.ridgeHeight);
   }
 }
 
@@ -396,114 +584,74 @@ function appendVault(buffers: BuildingBuffers, plan: BuildingPlan, rings: number
   }
 }
 
-function addRoofQuad(
-  buffers: BuildingBuffers,
-  plan: BuildingPlan,
-  first: Point,
-  second: Point,
-  third: Point,
-  fourth: Point,
-  firstHeight: number,
-  secondHeight: number,
-  thirdHeight: number,
-  fourthHeight: number,
-): void {
-  buffers.addTriangle(
-    roofCorner(first, firstHeight, plan, shadeForHeight(firstHeight, plan)),
-    roofCorner(second, secondHeight, plan, shadeForHeight(secondHeight, plan)),
-    roofCorner(third, thirdHeight, plan, shadeForHeight(thirdHeight, plan)),
-    'up',
-  );
-  buffers.addTriangle(
-    roofCorner(first, firstHeight, plan, shadeForHeight(firstHeight, plan)),
-    roofCorner(third, thirdHeight, plan, shadeForHeight(thirdHeight, plan)),
-    roofCorner(fourth, fourthHeight, plan, shadeForHeight(fourthHeight, plan)),
-    'up',
-  );
-}
-
-function addRoofTriangle(
-  buffers: BuildingBuffers,
-  plan: BuildingPlan,
-  first: Point,
-  second: Point,
-  third: Point,
-  firstHeight: number,
-  secondHeight: number,
-  thirdHeight: number,
-): void {
-  buffers.addTriangle(
-    roofCorner(first, firstHeight, plan, shadeForHeight(firstHeight, plan)),
-    roofCorner(second, secondHeight, plan, shadeForHeight(secondHeight, plan)),
-    roofCorner(third, thirdHeight, plan, shadeForHeight(thirdHeight, plan)),
-    'up',
-  );
-}
-
-function appendGable(buffers: BuildingBuffers, plan: BuildingPlan, start: Point, end: Point, apex: Point): void {
-  const outward = edgeOutward(start, end);
-
-  if (!outward) {
-    return;
-  }
-
-  const length = edgeLengthOf(start, end);
-  const eaveV = elevationV(plan.eaveHeight, plan.floorHeight);
-  const ridgeV = elevationV(plan.ridgeHeight, plan.floorHeight);
-  const spanU = wallU(length, plan.bayWidth);
-  buffers.addTriangle(
-    wallCorner(start, plan.eaveHeight, 0, eaveV, plan, wallTopShade),
-    wallCorner(end, plan.eaveHeight, spanU, eaveV, plan, wallTopShade),
-    wallCorner(apex, plan.ridgeHeight, spanU * 0.5, ridgeV, plan, wallTopShade),
-    'out',
-    outward,
-  );
-}
-
-function clutterFor(building: Building, plan: BuildingPlan): RoofClutterPiece[] {
+function clutterFor(building: Building, plan: BuildingPlan): ClutterGroup | null {
   if (plan.landmark || plan.roofKind !== 'flat' || plan.area <= 150 || building.height <= 8) {
-    return [];
+    return null;
   }
 
-  const parapets = longestEdges(plan.footprint, 4).map((edge) => parapetPiece(edge.start, edge.end, plan));
+  const parapets: RoofClutterPiece[] = [];
+
+  for (let index = 0; index < plan.footprint.length; index += 1) {
+    const start = plan.footprint[index];
+    const end = plan.footprint[(index + 1) % plan.footprint.length];
+
+    if (!start || !end) {
+      continue;
+    }
+
+    const piece = parapetPiece(start, end, plan);
+
+    if (piece) {
+      parapets.push(piece);
+    }
+  }
+
   const centroid = polygonCentroid(plan.footprint);
   const unit = Math.min(Math.max(Math.sqrt(plan.area) * 0.085, 2.2), 6.8);
   const hvac = detailPiece(plan, centroid, unit * 1.35, unit * 0.42, unit * 0.86, building.id + 0.4, building.id + 1.7, 0x8d949a);
   const tank =
-    plan.area > 480 && hashUnit(building.id + 11.2) < 0.18
+    plan.area > 480 && hashUnit(building.id + 11.2) < tankShare
       ? detailPiece(plan, centroid, unit * 0.72, unit * 0.95, unit * 0.72, building.id + 5.5, building.id + 8.2, 0x5e676e)
       : null;
-  const ordered: RoofClutterPiece[] = [];
-  const first = parapets[0];
-  const second = parapets[1];
-  const third = parapets[2];
-  const fourth = parapets[3];
 
-  if (first) {
-    ordered.push(first);
+  return {
+    id: building.id,
+    area: plan.area,
+    parapets,
+    hvac: hvac ? [hvac] : [],
+    tanks: tank && !overlapsPiece(tank, hvac) ? [tank] : [],
+  };
+}
+
+function overlapsPiece(piece: RoofClutterPiece, other: RoofClutterPiece | null): boolean {
+  if (!other) {
+    return false;
   }
 
-  if (second) {
-    ordered.push(second);
+  const reach = (Math.max(piece.scaleX, piece.scaleZ) + Math.max(other.scaleX, other.scaleZ)) * 0.5;
+
+  return Math.hypot(piece.x - other.x, piece.z - other.z) < reach;
+}
+
+function budgetClutter(groups: readonly ClutterGroup[]): { pieces: RoofClutterPiece[]; counts: ClutterCounts } {
+  const pieces: RoofClutterPiece[] = [];
+  const counts: ClutterCounts = { qualifyingRoofs: groups.length, dressedRoofs: 0, parapets: 0, hvac: 0, tanks: 0 };
+
+  for (const group of groups) {
+    const size = group.parapets.length + group.hvac.length + group.tanks.length;
+
+    if (size === 0 || group.parapets.length > maximumParapetEdges || pieces.length + size > clutterCap) {
+      continue;
+    }
+
+    pieces.push(...group.parapets, ...group.hvac, ...group.tanks);
+    counts.dressedRoofs += 1;
+    counts.parapets += group.parapets.length;
+    counts.hvac += group.hvac.length;
+    counts.tanks += group.tanks.length;
   }
 
-  if (hvac) {
-    ordered.push(hvac);
-  }
-
-  if (third) {
-    ordered.push(third);
-  }
-
-  if (fourth) {
-    ordered.push(fourth);
-  }
-
-  if (tank) {
-    ordered.push(tank);
-  }
-
-  return ordered;
+  return { pieces, counts };
 }
 
 function parapetPiece(start: Point, end: Point, plan: BuildingPlan): RoofClutterPiece | null {
@@ -511,7 +659,7 @@ function parapetPiece(start: Point, end: Point, plan: BuildingPlan): RoofClutter
   const sceneDeltaZ = sceneZFromWorld(end[1]) - sceneZFromWorld(start[1]);
   const span = Math.hypot(sceneDeltaX, sceneDeltaZ);
 
-  if (span < 4) {
+  if (span < minimumParapetSpan) {
     return null;
   }
 
@@ -527,7 +675,7 @@ function parapetPiece(start: Point, end: Point, plan: BuildingPlan): RoofClutter
     z: sceneZFromWorld((start[1] + end[1]) / 2) - outwardZ * (thickness / 2),
     dirX: sceneDeltaX / span,
     dirZ: sceneDeltaZ / span,
-    scaleX: Math.max(span - thickness * 1.4, span * 0.82),
+    scaleX: span,
     scaleY: height,
     scaleZ: thickness,
     color: parapetColor.getHex(),
@@ -581,35 +729,6 @@ function detailPiece(
     scaleZ,
     color,
   };
-}
-
-function zipClutter(groups: readonly ClutterGroup[]): RoofClutterPiece[] {
-  const chosen: RoofClutterPiece[] = [];
-
-  for (let round = 0; chosen.length < clutterCap; round += 1) {
-    let added = false;
-
-    for (const group of groups) {
-      const piece = group.pieces[round];
-
-      if (!piece) {
-        continue;
-      }
-
-      chosen.push(piece);
-      added = true;
-
-      if (chosen.length >= clutterCap) {
-        break;
-      }
-    }
-
-    if (!added) {
-      break;
-    }
-  }
-
-  return chosen;
 }
 
 function wallCorner(point: Point, height: number, u: number, v: number, plan: BuildingPlan, shade: number): Corner {
@@ -677,38 +796,6 @@ function edgeOutward(start: Point, end: Point): [number, number, number] | null 
   }
 
   return [deltaY / length, 0, deltaX / length];
-}
-
-function edgeLengthOf(start: Point, end: Point): number {
-  return Math.hypot(end[0] - start[0], end[1] - start[1]);
-}
-
-function midpoint(start: Point, end: Point): Point {
-  return [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2];
-}
-
-function insetRidge(start: Point, end: Point, gableSpan: number): { start: Point; end: Point } | null {
-  const deltaX = end[0] - start[0];
-  const deltaY = end[1] - start[1];
-  const length = Math.hypot(deltaX, deltaY);
-
-  if (length < 1.4) {
-    return null;
-  }
-
-  const inset = Math.min(length * 0.42, gableSpan * 0.5);
-
-  if (inset * 2 >= length - 0.35) {
-    return null;
-  }
-
-  const unitX = deltaX / length;
-  const unitY = deltaY / length;
-
-  return {
-    start: [start[0] + unitX * inset, start[1] + unitY * inset],
-    end: [end[0] - unitX * inset, end[1] - unitY * inset],
-  };
 }
 
 function vaultSample(point: Point, centroid: Point, blend: number, eave: number, peak: number): { x: number; y: number; h: number } {

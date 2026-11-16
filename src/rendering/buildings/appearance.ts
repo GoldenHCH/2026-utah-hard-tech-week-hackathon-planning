@@ -4,8 +4,9 @@ import {
   areasMatch,
   convexHull,
   counterClockwiseFootprint,
-  edgeLength,
   isConvex,
+  isStarShapedFrom,
+  orientedBox,
   polygonCentroid,
   signedArea,
   simplifyFootprint,
@@ -32,6 +33,8 @@ const minimumBuildingHeight = 3;
 const lightSimplifyEpsilon = 0.45;
 const pitchSimplifyEpsilon = 2.15;
 const smallRoofArea = 400;
+const houseBoxCoverage = 0.72;
+const houseHipCoverage = 0.5;
 const landmarkRoofRise = 18;
 const landmarkPattern = /delta center|vivint/i;
 
@@ -126,6 +129,8 @@ export interface BuildingPlan {
   area: number;
   landmark: boolean;
   eastHouse: boolean;
+  windowOffsetU: number;
+  windowOffsetV: number;
 }
 
 const facadePattern: Record<number, FacadePattern> = {
@@ -176,32 +181,15 @@ export function planBuilding(building: Building): BuildingPlan | null {
   const hints = readAppearanceHints(building);
   const lightRing = simplifyFootprint(rawFootprint, lightSimplifyEpsilon);
   const baseRing = areasMatch(area, Math.abs(signedArea(lightRing)), 0.08) ? lightRing : rawFootprint;
-  const pitchedRing = simplifyFootprint(baseRing, pitchSimplifyEpsilon);
-  const pitchedArea = Math.abs(signedArea(pitchedRing));
-  const smallRing =
-    pitchedRing.length <= 4 &&
-    pitchedRing.length >= 3 &&
-    pitchedArea < smallRoofArea &&
-    areasMatch(Math.abs(signedArea(baseRing)), pitchedArea, 0.14) &&
-    isConvex(pitchedRing)
-      ? pitchedRing
-      : null;
   const landmark = isLandmark(building);
   const massing = landmark ? landmarkMassing(baseRing, area) : baseRing;
   const eastHouse = isEastHouse(building, massing, area);
-  const roofKind = chooseRoofKind(building, hints, landmark, eastHouse, smallRing !== null, area);
-  const footprint = roofKind === 'gabled' || roofKind === 'hipped' ? (smallRing ?? massing) : massing;
-  let usableKind = footprint.length <= 4 && isConvex(footprint) ? roofKind : downgradeRoof(roofKind);
-
-  if ((usableKind === 'gabled' || usableKind === 'hipped') && footprint.length !== 4) {
-    usableKind = 'pyramidal';
-  }
-
+  const choice = chooseRoof(building, hints, landmark, eastHouse, massing, area);
+  const footprint = choice.footprint;
   const top = Math.max(building.height, minimumBuildingHeight);
   const baseHeight = Math.min(hints.minHeight, top - 0.7);
-  const heights = resolveHeights(top, Math.max(baseHeight, 0), usableKind, landmark, hints);
-  const finalKind =
-    !landmark && heights.ridgeHeight - heights.eaveHeight < 0.6 ? 'flat' : usableKind;
+  const heights = resolveHeights(top, Math.max(baseHeight, 0), choice.kind, landmark, hints);
+  const finalKind = !landmark && heights.ridgeHeight - heights.eaveHeight < 0.6 ? 'flat' : choice.kind;
   const wallStyle = selectWallStyle(building, hints, top, area, landmark);
   const pattern = patternFor(wallStyle);
   const floorHeight = resolveFloorHeight(hints, heights.eaveHeight - heights.baseHeight, pattern.floorHeight);
@@ -216,66 +204,102 @@ export function planBuilding(building: Building): BuildingPlan | null {
     roofKind: finalKind,
     baseHeight: heights.baseHeight,
     eaveHeight: heights.eaveHeight,
-    ridgeHeight: heights.ridgeHeight,
+    ridgeHeight: finalKind === 'flat' ? heights.eaveHeight : heights.ridgeHeight,
     floorHeight,
     bayWidth: pattern.bayWidth,
     area,
     landmark,
     eastHouse,
+    windowOffsetU: Math.floor(hashUnit(building.id + 13.7) * baysPerTile) / baysPerTile,
+    windowOffsetV: Math.floor(hashUnit(building.id + 21.3) * floorsPerTile) / floorsPerTile,
   };
 }
 
-function chooseRoofKind(
+interface RoofChoice {
+  kind: RoofKind;
+  footprint: readonly Point[];
+}
+
+function chooseRoof(
   building: Building,
   hints: AppearanceHints,
   landmark: boolean,
   eastHouse: boolean,
-  small: boolean,
+  massing: Point[],
   area: number,
-): RoofKind {
+): RoofChoice {
+  const flat: RoofChoice = { kind: 'flat', footprint: massing };
+  const starShaped = isStarShapedFrom(massing, polygonCentroid(massing));
+
   if (landmark) {
-    return 'vault';
+    return { kind: starShaped ? 'vault' : 'pyramidal', footprint: massing };
   }
 
   const shape = hints.roofShape;
 
   if (shape === 'flat') {
-    return 'flat';
+    return flat;
   }
 
   if (shape === 'pyramidal') {
-    return 'pyramidal';
+    return { kind: 'pyramidal', footprint: massing };
   }
 
   if (shape === 'dome') {
-    return 'dome';
+    return { kind: starShaped ? 'dome' : 'pyramidal', footprint: massing };
   }
 
-  if (shape === 'gabled') {
-    return small ? 'gabled' : 'dome';
+  const rectangle = rectangleRing(massing);
+
+  if (shape === 'gabled' || shape === 'hipped') {
+    return { kind: shape, footprint: rectangle ?? massing };
   }
 
-  if (shape === 'hipped' || shape === 'other') {
-    return small ? 'hipped' : shape === 'hipped' ? 'dome' : 'flat';
+  if (shape === 'other') {
+    return rectangle && area < smallRoofArea ? { kind: 'hipped', footprint: rectangle } : flat;
   }
 
-  if (small && eastHouse) {
-    return hashUnit(building.id + 2.2) > 0.74 ? 'hipped' : 'gabled';
+  if (!eastHouse || area >= smallRoofArea) {
+    return flat;
   }
 
-  if (eastHouse && area < smallRoofArea) {
-    return 'dome';
+  const pitch: RoofKind = hashUnit(building.id + 2.2) > 0.74 ? 'hipped' : 'gabled';
+
+  if (rectangle) {
+    return { kind: pitch, footprint: rectangle };
   }
 
-  return 'flat';
+  const coverage = boxCoverage(massing, area);
+
+  if (coverage >= houseBoxCoverage) {
+    return { kind: pitch, footprint: massing };
+  }
+
+  if (coverage >= houseHipCoverage && starShaped) {
+    return { kind: 'hipped', footprint: massing };
+  }
+
+  return flat;
 }
 
-function downgradeRoof(kind: RoofKind): RoofKind {
-  if (kind === 'gabled' || kind === 'hipped') {
-    return 'pyramidal';
+function rectangleRing(ring: readonly Point[]): Point[] | null {
+  const simplified = simplifyFootprint(ring, pitchSimplifyEpsilon);
+
+  if (simplified.length < 3 || simplified.length > 4 || !isConvex(simplified)) {
+    return null;
   }
 
-  return kind;
+  return areasMatch(Math.abs(signedArea(ring)), Math.abs(signedArea(simplified)), 0.14) ? simplified : null;
+}
+
+function boxCoverage(ring: readonly Point[], area: number): number {
+  const box = orientedBox(ring);
+
+  if (!box || box.halfWidth <= 0 || box.halfLength <= 0) {
+    return 0;
+  }
+
+  return area / (4 * box.halfLength * box.halfWidth);
 }
 
 function resolveHeights(
@@ -485,7 +509,7 @@ function landmarkMassing(footprint: Point[], area: number): Point[] {
   return footprint;
 }
 
-function isLandmark(building: Building): boolean {
+export function isLandmark(building: Building): boolean {
   return building.name !== undefined && landmarkPattern.test(building.name);
 }
 
@@ -646,29 +670,4 @@ function hashString(value: string): number {
 
 function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(Math.max(value, minimum), maximum);
-}
-
-export function longestEdges(footprint: readonly Point[], limit: number): { start: Point; end: Point; length: number }[] {
-  const edges: { start: Point; end: Point; length: number }[] = [];
-
-  for (let index = 0; index < footprint.length; index += 1) {
-    const start = footprint[index];
-    const end = footprint[(index + 1) % footprint.length];
-
-    if (!start || !end) {
-      continue;
-    }
-
-    const length = edgeLength(start, end);
-
-    if (length < 4) {
-      continue;
-    }
-
-    edges.push({ start, end, length });
-  }
-
-  edges.sort((first, second) => second.length - first.length);
-
-  return edges.slice(0, limit);
 }
