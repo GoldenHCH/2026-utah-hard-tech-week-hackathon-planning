@@ -11,7 +11,7 @@ import {
   movementsConflict,
   sweepNear,
 } from './junctions';
-import type { JunctionGeometry, Movement } from './junctions';
+import type { CrossingEntry, JunctionGeometry, Movement } from './junctions';
 import { buildRoadNetwork, nearestTravelLane, poseOnLane, poseWithOffset, projectOntoEdge, projectOntoNetwork, wrapAngle } from './lanes';
 import type { EdgeGeometry, LanePoint, RoadNetwork } from './lanes';
 import {
@@ -89,6 +89,18 @@ interface Candidate {
   speed: number;
 }
 
+interface CrossingApproach {
+  npc: number;
+  road: number;
+  hold: number;
+  clear: number;
+}
+
+interface CrossingRef {
+  crossing: number;
+  entry: CrossingEntry;
+}
+
 interface Segment {
   edge: number;
   lane: number;
@@ -158,6 +170,9 @@ export class TrafficSystem {
   private readonly _externalById = new Map<string, TrackedExternal>();
   private _snapshot: readonly NpcVehicleState[] | null = null;
   private _stepRemaining = 0;
+  private readonly _crossingsByEdge = new Map<number, CrossingRef[]>();
+  private _crossingHolders: Set<number>[] = [];
+  private _crossingQueues: number[][] = [];
 
   public constructor(world: World, options: TrafficSystemOptions) {
     const geometry = geometryFor(world);
@@ -181,6 +196,13 @@ export class TrafficSystem {
     this._entryExternals = this._network.nodes.map(() => []);
     this._nodeTouched = new Uint8Array(this._network.nodes.length);
     this._approachers = this._network.nodes.map(() => []);
+    this._junctions.crossings.forEach((crossing, index) => {
+      for (const entry of crossing.entries) {
+        const list = this._crossingsByEdge.get(entry.edge) ?? [];
+        list.push({ crossing: index, entry });
+        this._crossingsByEdge.set(entry.edge, list);
+      }
+    });
     this._npcs = this._spawn();
     this._afterChange();
   }
@@ -330,6 +352,8 @@ export class TrafficSystem {
 
   private _afterChange(): void {
     this._snapshot = null;
+    this._crossingHolders = this._junctions.crossings.map(() => new Set<number>());
+    this._crossingQueues = this._junctions.crossings.map(() => []);
     this._gates = this._npcs.map(() => null);
     this._writePoses();
     this._rebuildBuckets();
@@ -344,6 +368,7 @@ export class TrafficSystem {
     this._rebuildEntries();
     this._planGates();
     const holds = this._decide();
+    this._reserveCrossings(holds);
     const candidates = this._corridorCandidates();
     const count = this._npcs.length;
     const nextSpeed = new Float64Array(count);
@@ -602,6 +627,108 @@ export class TrafficSystem {
     }
 
     return holds;
+  }
+
+  private _reserveCrossings(holds: number[]): void {
+    if (this._junctions.crossings.length === 0) {
+      return;
+    }
+
+    const approaches: CrossingApproach[][] = this._junctions.crossings.map(() => []);
+
+    for (let index = 0; index < this._npcs.length; index += 1) {
+      const npc = this._npcs[index];
+
+      if (!npc) {
+        continue;
+      }
+
+      const window = Math.max(25, (npc.speed * npc.speed) / 4 + 15);
+      const seen = new Set<number>();
+
+      for (const segment of this._segments(npc)) {
+        if (segment.base > gateLookMetres) {
+          break;
+        }
+
+        for (const ref of this._crossingsByEdge.get(segment.edge) ?? []) {
+          const hold = segment.base + ref.entry.hold;
+          const clear = segment.base + ref.entry.clear;
+
+          if (seen.has(ref.crossing) || clear <= 0) {
+            continue;
+          }
+
+          seen.add(ref.crossing);
+
+          if (hold <= window) {
+            approaches[ref.crossing]?.push({ npc: index, road: ref.entry.road, hold, clear });
+          }
+        }
+      }
+    }
+
+    approaches.forEach((list, crossing) => {
+      const holders = this._crossingHolders[crossing] ?? new Set<number>();
+      const queue = this._crossingQueues[crossing] ?? [];
+      const roadOf = new Map(list.map((approach) => [approach.npc, approach.road]));
+      const occupied = new Set<number>();
+
+      for (const holder of [...holders]) {
+        const approach = list.find((candidate) => candidate.npc === holder);
+        const npc = this._npcs[holder];
+
+        if (!approach || !npc || (approach.hold > 0.5 && npc.speed < stoppedSpeedMps)) {
+          holders.delete(holder);
+        } else {
+          occupied.add(approach.road);
+        }
+      }
+
+      for (const external of this._externals) {
+        for (const ref of external.projected ? (this._crossingsByEdge.get(external.edgeIndex) ?? []) : []) {
+          if (ref.crossing === crossing && external.distance >= ref.entry.hold && external.distance < ref.entry.clear) {
+            occupied.add(ref.entry.road);
+          }
+        }
+      }
+
+      const waiting = queue.filter((index) => roadOf.has(index) && !holders.has(index));
+      queue.length = 0;
+      queue.push(...waiting);
+      const pending = list.filter((approach) => !holders.has(approach.npc)).sort((first, second) => first.hold - second.hold || first.npc - second.npc);
+
+      for (const approach of pending) {
+        const npc = this._npcs[approach.npc];
+
+        if (!npc) {
+          continue;
+        }
+
+        const committed = approach.hold <= 0.05 || (npc.speed * npc.speed) / (2 * approach.hold) > releaseDecel;
+        const otherHeld = [...occupied].some((road) => road !== approach.road);
+        const place = queue.indexOf(approach.npc);
+        const ahead = place < 0 ? queue : queue.slice(0, place);
+        const otherQueued = ahead.some((index) => roadOf.get(index) !== approach.road);
+
+        if (committed || (!otherHeld && !otherQueued)) {
+          holders.add(approach.npc);
+          occupied.add(approach.road);
+
+          if (place >= 0) {
+            queue.splice(place, 1);
+          }
+
+          continue;
+        }
+
+        holds[approach.npc] = Math.min(holds[approach.npc] ?? Number.POSITIVE_INFINITY, approach.hold);
+
+        if (place < 0) {
+          queue.push(approach.npc);
+        }
+      }
+    });
   }
 
   private _holdBeyond(index: number, npc: NpcVehicle, gate: Gate): number {
@@ -1495,8 +1622,9 @@ export class TrafficSystem {
       for (const nodeIndex of [...track.satisfiedNodes]) {
         const node = this._network.nodes[nodeIndex];
         const stillThere = edge !== undefined && (edge.fromIndex === nodeIndex || edge.toIndex === nodeIndex);
+        const leftJunction = edge !== undefined && edge.fromIndex === nodeIndex && track.distance > (this._junctions.startZone[edge.index] ?? 0) + exitClearMetres;
 
-        if (!node || (!stillThere && Math.hypot(track.x - node.x, track.y - node.y) > 30)) {
+        if (!node || leftJunction || (!stillThere && Math.hypot(track.x - node.x, track.y - node.y) > 30)) {
           track.satisfiedNodes.delete(nodeIndex);
         }
       }

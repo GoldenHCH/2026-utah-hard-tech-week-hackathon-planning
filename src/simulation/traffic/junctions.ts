@@ -1,4 +1,4 @@
-import { clamp, poseWithOffset, turnKind, wrapAngle } from './lanes';
+import { clamp, poseWithOffset, projectOntoEdge, turnKind, wrapAngle } from './lanes';
 import type { EdgeGeometry, LanePoint, NodeGeometry, RoadNetwork, TurnKind } from './lanes';
 
 export interface Movement {
@@ -25,6 +25,19 @@ export interface Movement {
   maxY: number;
 }
 
+export interface CrossingEntry {
+  edge: number;
+  road: number;
+  hold: number;
+  clear: number;
+}
+
+export interface Crossing {
+  x: number;
+  y: number;
+  entries: CrossingEntry[];
+}
+
 export interface JunctionGeometry {
   roadCount: number[];
   junction: boolean[];
@@ -37,7 +50,7 @@ export interface JunctionGeometry {
   movementKeys: Map<number, number>;
   conflictCache: Map<number, boolean>;
   edgeCount: number;
-  crossings: { x: number; y: number }[];
+  crossings: Crossing[];
 }
 
 export const laneStride = 8;
@@ -51,6 +64,8 @@ const holdClearanceMetres = 3.0;
 const collinearRadians = (30 * Math.PI) / 180;
 const zoneShareOfEdge = 0.9;
 const maximumBlendMetres = 14;
+const crossingMarginMetres = 1.5;
+const rearOverhangMetres = 1;
 
 export function headingAtNode(edge: EdgeGeometry, nodeIndex: number): number {
   return edge.toIndex === nodeIndex ? edge.endHeading : edge.startHeading;
@@ -598,8 +613,8 @@ function computeConflict(first: Movement, second: Movement): boolean {
   return false;
 }
 
-function unnodedCrossings(network: RoadNetwork): { x: number; y: number }[] {
-  const crossings: { x: number; y: number }[] = [];
+function unnodedCrossings(network: RoadNetwork): Crossing[] {
+  const crossings: Crossing[] = [];
   const roads = network.edges.filter((edge) => edge.oppositeIndex < 0 || edge.index < edge.oppositeIndex);
 
   for (let first = 0; first < roads.length; first += 1) {
@@ -619,12 +634,32 @@ function unnodedCrossings(network: RoadNetwork): { x: number; y: number }[] {
       const point = polylineIntersection(a, b);
 
       if (point) {
-        crossings.push(point);
+        crossings.push({
+          x: point.x,
+          y: point.y,
+          entries: [...crossingEntries(network, a, 0, b.width, point), ...crossingEntries(network, b, 1, a.width, point)],
+        });
       }
     }
   }
 
   return crossings;
+}
+
+function crossingEntries(network: RoadNetwork, road: EdgeGeometry, group: number, otherWidth: number, point: { x: number; y: number }): CrossingEntry[] {
+  const directed = [road, network.edges[road.oppositeIndex]].filter((edge): edge is EdgeGeometry => edge !== undefined);
+  const reach = otherWidth / 2 + crossingMarginMetres;
+
+  return directed.map((edge) => {
+    const at = projectOntoEdge(edge, point.x, point.y).distance;
+
+    return {
+      edge: edge.index,
+      road: group,
+      hold: at - reach - frontReachMetres,
+      clear: at + reach + rearOverhangMetres,
+    };
+  });
 }
 
 function polylineIntersection(a: EdgeGeometry, b: EdgeGeometry): { x: number; y: number } | null {
