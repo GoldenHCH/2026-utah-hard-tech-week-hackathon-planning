@@ -3,8 +3,12 @@ import { resolve } from 'node:path';
 import type {
   Building,
   HighwayType,
+  IntersectionControl,
+  IntersectionControlKind,
+  IntersectionControlSource,
   Landmark,
   Point,
+  RoofShape,
   WorldBounds,
   WorldData,
   WorldEdge,
@@ -19,6 +23,8 @@ interface OsmCoordinate {
 interface OsmWay {
   readonly type: string;
   readonly id: number;
+  readonly lat?: number;
+  readonly lon?: number;
   readonly nodes?: readonly number[];
   readonly geometry?: readonly (OsmCoordinate | null)[];
   readonly tags?: Readonly<Record<string, string>>;
@@ -40,6 +46,7 @@ interface DraftEdge {
 }
 
 interface DraftBuilding {
+  readonly osmId: number;
   readonly footprint: Point[];
   readonly height: number;
   readonly hasRealHeight: boolean;
@@ -47,6 +54,25 @@ interface DraftBuilding {
   readonly kind: string;
   readonly name?: string;
   readonly searchNames: string;
+  readonly colour?: string;
+  readonly material?: string;
+  readonly roofShape?: RoofShape;
+  readonly roofColour?: string;
+  readonly minHeight?: number;
+  readonly levels?: number;
+  readonly roofLevels?: number;
+  readonly partOf?: number;
+}
+
+interface ParentBuilding {
+  readonly id: number;
+  readonly osmId: number;
+  readonly footprint: readonly Point[];
+  readonly area: number;
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
 }
 
 const origin = { lat: 40.765, lon: -111.8925 };
@@ -63,7 +89,13 @@ const homeMinimumOffsetEastOfStateStreet = 300;
 
 const roadsPath = resolve('data/osm/slc-roads.json');
 const buildingsPath = resolve('data/osm/slc-buildings.json');
+const signalsPath = resolve('data/osm/slc-signals.json');
+const buildingPartsPath = resolve('data/osm/slc-building-parts.json');
 const outputPath = resolve('public/data/slc-world.json');
+const signalMatchMetres = 3;
+const approachMatchMetres = 30;
+const maximumWorldBytes = 1_300_000;
+const boundaryHitMetres = 0.05;
 
 const supportedHighways: readonly HighwayType[] = ['primary', 'secondary', 'tertiary', 'residential', 'unclassified'];
 
@@ -97,6 +129,179 @@ const defaultHeightByBuildingKind: Record<string, number> = {
   stadium: 30,
 };
 const fallbackBuildingHeight = 10;
+
+const highwayRank: Record<HighwayType, number> = {
+  primary: 0,
+  secondary: 1,
+  tertiary: 2,
+  unclassified: 3,
+  residential: 4,
+};
+
+const arterialHighways = new Set<HighwayType>(['primary', 'secondary', 'tertiary']);
+
+const controlRank: Record<IntersectionControlKind, number> = {
+  none: 0,
+  yield: 1,
+  stop: 2,
+  signals: 3,
+};
+
+const namedRoofShapes = ['flat', 'gabled', 'hipped', 'pyramidal', 'dome'] as const;
+
+const cssColourNames = new Set<string>([
+  'aliceblue',
+  'antiquewhite',
+  'aqua',
+  'aquamarine',
+  'azure',
+  'beige',
+  'bisque',
+  'black',
+  'blanchedalmond',
+  'blue',
+  'blueviolet',
+  'brown',
+  'burlywood',
+  'cadetblue',
+  'chartreuse',
+  'chocolate',
+  'coral',
+  'cornflowerblue',
+  'cornsilk',
+  'crimson',
+  'cyan',
+  'darkblue',
+  'darkcyan',
+  'darkgoldenrod',
+  'darkgray',
+  'darkgreen',
+  'darkgrey',
+  'darkkhaki',
+  'darkmagenta',
+  'darkolivegreen',
+  'darkorange',
+  'darkorchid',
+  'darkred',
+  'darksalmon',
+  'darkseagreen',
+  'darkslateblue',
+  'darkslategray',
+  'darkslategrey',
+  'darkturquoise',
+  'darkviolet',
+  'deeppink',
+  'deepskyblue',
+  'dimgray',
+  'dimgrey',
+  'dodgerblue',
+  'firebrick',
+  'floralwhite',
+  'forestgreen',
+  'fuchsia',
+  'gainsboro',
+  'ghostwhite',
+  'gold',
+  'goldenrod',
+  'gray',
+  'green',
+  'greenyellow',
+  'grey',
+  'honeydew',
+  'hotpink',
+  'indianred',
+  'indigo',
+  'ivory',
+  'khaki',
+  'lavender',
+  'lavenderblush',
+  'lawngreen',
+  'lemonchiffon',
+  'lightblue',
+  'lightcoral',
+  'lightcyan',
+  'lightgoldenrodyellow',
+  'lightgray',
+  'lightgreen',
+  'lightgrey',
+  'lightpink',
+  'lightsalmon',
+  'lightseagreen',
+  'lightskyblue',
+  'lightslategray',
+  'lightslategrey',
+  'lightsteelblue',
+  'lightyellow',
+  'lime',
+  'limegreen',
+  'linen',
+  'magenta',
+  'maroon',
+  'mediumaquamarine',
+  'mediumblue',
+  'mediumorchid',
+  'mediumpurple',
+  'mediumseagreen',
+  'mediumslateblue',
+  'mediumspringgreen',
+  'mediumturquoise',
+  'mediumvioletred',
+  'midnightblue',
+  'mintcream',
+  'mistyrose',
+  'moccasin',
+  'navajowhite',
+  'navy',
+  'oldlace',
+  'olive',
+  'olivedrab',
+  'orange',
+  'orangered',
+  'orchid',
+  'palegoldenrod',
+  'palegreen',
+  'paleturquoise',
+  'palevioletred',
+  'papayawhip',
+  'peachpuff',
+  'peru',
+  'pink',
+  'plum',
+  'powderblue',
+  'purple',
+  'rebeccapurple',
+  'red',
+  'rosybrown',
+  'royalblue',
+  'saddlebrown',
+  'salmon',
+  'sandybrown',
+  'seagreen',
+  'seashell',
+  'sienna',
+  'silver',
+  'skyblue',
+  'slateblue',
+  'slategray',
+  'slategrey',
+  'snow',
+  'springgreen',
+  'steelblue',
+  'tan',
+  'teal',
+  'thistle',
+  'tomato',
+  'turquoise',
+  'violet',
+  'wheat',
+  'white',
+  'whitesmoke',
+  'yellow',
+  'yellowgreen',
+]);
+
+const downtownAvenues = ['State Street', 'Main Street', 'West Temple'] as const;
+const downtownStreets = ['100 South', '200 South', '300 South', '400 South', 'North Temple', 'South Temple'] as const;
 
 function project(coordinate: OsmCoordinate): Point {
   return [
@@ -139,6 +344,14 @@ function polylineLength(points: readonly Point[]): number {
 function readOsm(path: string): OsmResponse {
   if (!existsSync(path)) {
     throw new Error(`Missing ${path}. Run "npm run fetch-osm" once (needs network) to download it.`);
+  }
+
+  return JSON.parse(readFileSync(path, 'utf8')) as OsmResponse;
+}
+
+function readOptionalOsm(path: string): OsmResponse | undefined {
+  if (!existsSync(path)) {
+    return undefined;
   }
 
   return JSON.parse(readFileSync(path, 'utf8')) as OsmResponse;
@@ -470,6 +683,89 @@ function parseHeightMetres(rawHeight: string | undefined): number | undefined {
   return metres > 0 ? metres : undefined;
 }
 
+function parseLevelCount(rawLevels: string | undefined): number | undefined {
+  if (rawLevels === undefined || !/^\s*[0-9]+(?:\.[0-9]+)?\s*$/.test(rawLevels)) {
+    return undefined;
+  }
+
+  const value = Number.parseFloat(rawLevels);
+
+  if (!Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+
+  return value;
+}
+
+function normaliseColour(rawColour: string | undefined): string | undefined {
+  if (rawColour === undefined) {
+    return undefined;
+  }
+
+  const value = rawColour.trim().toLowerCase();
+
+  if (value === '') {
+    return undefined;
+  }
+
+  if (cssColourNames.has(value)) {
+    return value;
+  }
+
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/.exec(value);
+  const bareHexMatch = hexMatch ? undefined : /^([0-9a-f]{3}|[0-9a-f]{6})$/.exec(value);
+  const digits = hexMatch?.[1] ?? bareHexMatch?.[1];
+
+  if (digits === undefined) {
+    return undefined;
+  }
+
+  const expanded = digits.length <= 4 ? [...digits].map((character) => `${character}${character}`).join('') : digits;
+
+  return `#${expanded.slice(0, 6)}`;
+}
+
+function parseRoofShape(rawShape: string | undefined): RoofShape | undefined {
+  if (rawShape === undefined) {
+    return undefined;
+  }
+
+  const token = rawShape.trim().toLowerCase().split(';')[0]?.trim() ?? '';
+
+  if (token === '') {
+    return undefined;
+  }
+
+  if ((namedRoofShapes as readonly string[]).includes(token)) {
+    return token as RoofShape;
+  }
+
+  return 'other';
+}
+
+function appearanceFromTags(tags: Readonly<Record<string, string>>): Pick<
+  DraftBuilding,
+  'colour' | 'material' | 'roofShape' | 'roofColour' | 'minHeight' | 'levels' | 'roofLevels'
+> {
+  const colour = normaliseColour(tags['building:colour'] ?? tags['building:color']);
+  const material = tags['building:material']?.trim();
+  const roofShape = parseRoofShape(tags['roof:shape']);
+  const roofColour = normaliseColour(tags['roof:colour'] ?? tags['roof:color']);
+  const minHeight = parseHeightMetres(tags['min_height']);
+  const levels = parseLevelCount(tags['building:levels']);
+  const roofLevels = parseLevelCount(tags['roof:levels']);
+
+  return {
+    ...(colour === undefined ? {} : { colour }),
+    ...(material === undefined || material === '' ? {} : { material }),
+    ...(roofShape === undefined ? {} : { roofShape }),
+    ...(roofColour === undefined ? {} : { roofColour }),
+    ...(minHeight === undefined ? {} : { minHeight }),
+    ...(levels === undefined ? {} : { levels }),
+    ...(roofLevels === undefined ? {} : { roofLevels }),
+  };
+}
+
 function signedArea(points: readonly Point[]): number {
   let doubledArea = 0;
 
@@ -498,6 +794,39 @@ function polygonCentroid(points: readonly Point[]): Point {
   return [centroidX / (6 * area), centroidY / (6 * area)];
 }
 
+function footprintInsideBounds(geometry: readonly (OsmCoordinate | null)[] | undefined, bounds: WorldBounds): Point[] | undefined {
+  if (!geometry) {
+    return undefined;
+  }
+
+  const projected = geometry.filter((coordinate): coordinate is OsmCoordinate => coordinate !== null).map(project);
+  const first = projected[0];
+  const last = projected[projected.length - 1];
+
+  if (first && last && projected.length > 1 && distance(first, last) < 0.01) {
+    projected.pop();
+  }
+
+  if (projected.length < 3) {
+    return undefined;
+  }
+
+  const insideBounds = projected.every(
+    (point) => point[0] >= bounds.minX && point[0] <= bounds.maxX && point[1] >= bounds.minY && point[1] <= bounds.maxY,
+  );
+  const area = signedArea(projected);
+
+  if (!insideBounds || Math.abs(area) < 1) {
+    return undefined;
+  }
+
+  if (area < 0) {
+    projected.reverse();
+  }
+
+  return projected;
+}
+
 function buildDraftBuildings(buildingsOsm: OsmResponse, bounds: WorldBounds): DraftBuilding[] {
   const draftBuildings: DraftBuilding[] = [];
 
@@ -505,32 +834,16 @@ function buildDraftBuildings(buildingsOsm: OsmResponse, bounds: WorldBounds): Dr
     const tags = way.tags ?? {};
     const kind = tags['building'];
 
-    if (way.type !== 'way' || !kind || !way.geometry) {
+    if (way.type !== 'way' || !kind) {
       continue;
     }
 
-    const projected = way.geometry.filter((coordinate): coordinate is OsmCoordinate => coordinate !== null).map(project);
-    const first = projected[0];
-    const last = projected[projected.length - 1];
+    const footprint = footprintInsideBounds(way.geometry, bounds);
 
-    if (first && last && projected.length > 1 && distance(first, last) < 0.01) {
-      projected.pop();
-    }
-
-    if (projected.length < 3) {
+    if (!footprint) {
       continue;
     }
 
-    const insideBounds = projected.every(
-      (point) => point[0] >= bounds.minX && point[0] <= bounds.maxX && point[1] >= bounds.minY && point[1] <= bounds.maxY,
-    );
-    const area = signedArea(projected);
-
-    if (!insideBounds || Math.abs(area) < 1) {
-      continue;
-    }
-
-    const footprint = area < 0 ? projected.reverse() : projected;
     const taggedHeight = parseHeightMetres(tags['height']);
     const levels = Number.parseFloat(tags['building:levels'] ?? '');
     const hasLevels = Number.isFinite(levels) && levels > 0;
@@ -540,6 +853,7 @@ function buildDraftBuildings(buildingsOsm: OsmResponse, bounds: WorldBounds): Dr
     const name = tags['name'];
 
     draftBuildings.push({
+      osmId: way.id,
       footprint,
       height,
       hasRealHeight: taggedHeight !== undefined,
@@ -547,10 +861,183 @@ function buildDraftBuildings(buildingsOsm: OsmResponse, bounds: WorldBounds): Dr
       kind,
       ...(name === undefined ? {} : { name }),
       searchNames: [tags['name'], tags['old_name'], tags['alt_name']].filter(Boolean).join(';'),
+      ...appearanceFromTags(tags),
     });
   }
 
   return draftBuildings;
+}
+
+function parentBuildings(drafts: readonly DraftBuilding[]): ParentBuilding[] {
+  return drafts.map((draft, id) => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+
+    for (const point of draft.footprint) {
+      minX = Math.min(minX, point[0]);
+      minY = Math.min(minY, point[1]);
+      maxX = Math.max(maxX, point[0]);
+      maxY = Math.max(maxY, point[1]);
+    }
+
+    return {
+      id,
+      osmId: draft.osmId,
+      footprint: draft.footprint,
+      area: Math.abs(signedArea(draft.footprint)),
+      minX,
+      minY,
+      maxX,
+      maxY,
+    };
+  });
+}
+
+function closestPointOnSegment(point: Point, start: Point, end: Point): { readonly distance: number; readonly point: Point } {
+  const deltaX = end[0] - start[0];
+  const deltaY = end[1] - start[1];
+  const lengthSquared = deltaX * deltaX + deltaY * deltaY;
+
+  if (lengthSquared === 0) {
+    return { distance: distance(point, start), point: start };
+  }
+
+  const unclamped = ((point[0] - start[0]) * deltaX + (point[1] - start[1]) * deltaY) / lengthSquared;
+  const fraction = Math.min(1, Math.max(0, unclamped));
+  const closest: Point = [start[0] + deltaX * fraction, start[1] + deltaY * fraction];
+
+  return { distance: distance(point, closest), point: closest };
+}
+
+function pointInPolygon(point: Point, polygon: readonly Point[]): boolean {
+  const x = point[0];
+  const y = point[1];
+  let inside = false;
+
+  for (let index = 0, previous = polygon.length - 1; index < polygon.length; previous = index++) {
+    const current = polygon[index]!;
+    const prior = polygon[previous]!;
+
+    if (closestPointOnSegment(point, prior, current).distance <= boundaryHitMetres) {
+      return true;
+    }
+
+    const crosses = current[1] > y !== prior[1] > y;
+
+    if (!crosses) {
+      continue;
+    }
+
+    const intersectionX = ((prior[0] - current[0]) * (y - current[1])) / (prior[1] - current[1]) + current[0];
+
+    if (x < intersectionX) {
+      inside = !inside;
+    }
+  }
+
+  return inside;
+}
+
+function enclosingBuildingId(point: Point, parents: readonly ParentBuilding[], partOsmId: number): number | undefined {
+  let bestId: number | undefined;
+  let bestArea = Infinity;
+
+  for (const parent of parents) {
+    if (parent.osmId === partOsmId) {
+      continue;
+    }
+
+    if (point[0] < parent.minX || point[0] > parent.maxX || point[1] < parent.minY || point[1] > parent.maxY) {
+      continue;
+    }
+
+    if (parent.area >= bestArea || !pointInPolygon(point, parent.footprint)) {
+      continue;
+    }
+
+    bestArea = parent.area;
+    bestId = parent.id;
+  }
+
+  return bestId;
+}
+
+function buildPartDrafts(
+  partsOsm: OsmResponse | undefined,
+  bounds: WorldBounds,
+  parents: readonly ParentBuilding[],
+): DraftBuilding[] {
+  if (!partsOsm) {
+    console.warn('data/osm/slc-building-parts.json is absent; building parts are skipped.');
+
+    return [];
+  }
+
+  const partDrafts: DraftBuilding[] = [];
+
+  for (const way of partsOsm.elements) {
+    const tags = way.tags ?? {};
+    const kind = tags['building:part'];
+
+    if (way.type !== 'way' || !kind) {
+      continue;
+    }
+
+    const footprint = footprintInsideBounds(way.geometry, bounds);
+
+    if (!footprint) {
+      continue;
+    }
+
+    const partOf = enclosingBuildingId(polygonCentroid(footprint), parents, way.id);
+
+    if (partOf === undefined) {
+      continue;
+    }
+
+    const taggedHeight = parseHeightMetres(tags['height']);
+    const levels = Number.parseFloat(tags['building:levels'] ?? '');
+    const hasLevels = Number.isFinite(levels) && levels > 0;
+    const height =
+      taggedHeight ??
+      (hasLevels ? levels * metresPerBuildingLevel : (defaultHeightByBuildingKind[kind] ?? fallbackBuildingHeight));
+    const name = tags['name'];
+
+    partDrafts.push({
+      osmId: way.id,
+      footprint,
+      height,
+      hasRealHeight: taggedHeight !== undefined,
+      hasLevelsHeight: taggedHeight === undefined && hasLevels,
+      kind,
+      ...(name === undefined ? {} : { name }),
+      searchNames: [tags['name'], tags['old_name'], tags['alt_name']].filter(Boolean).join(';'),
+      ...appearanceFromTags(tags),
+      partOf,
+    });
+  }
+
+  return partDrafts;
+}
+
+function toBuilding(draft: DraftBuilding, id: number, includeRoofColour: boolean): Building {
+  return {
+    id,
+    footprint: draft.footprint.map(roundPoint),
+    height: round2(draft.height),
+    kind: draft.kind,
+    ...(draft.name === undefined ? {} : { name: draft.name }),
+    ...(draft.colour === undefined ? {} : { colour: draft.colour }),
+    ...(draft.material === undefined ? {} : { material: draft.material }),
+    ...(draft.roofShape === undefined ? {} : { roofShape: draft.roofShape }),
+    ...(includeRoofColour && draft.roofColour !== undefined ? { roofColour: draft.roofColour } : {}),
+    ...(draft.minHeight === undefined ? {} : { minHeight: round2(draft.minHeight) }),
+    ...(draft.levels === undefined ? {} : { levels: draft.levels }),
+    ...(draft.roofLevels === undefined ? {} : { roofLevels: draft.roofLevels }),
+    ...(draft.partOf === undefined ? {} : { partOf: draft.partOf }),
+  };
 }
 
 function computeBounds(nodes: readonly WorldNode[]): WorldBounds {
@@ -682,6 +1169,305 @@ function findHome(nodes: readonly WorldNode[], edges: readonly WorldEdge[], kept
   return { id: 'home', kind: 'home', label: "Owner's home", x: homeNode.x, y: homeNode.y, nodeId: homeNode.id };
 }
 
+function sharesRoadName(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  for (const name of left) {
+    if (right.has(name)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function graphNodeIdsForSignal(
+  point: Point,
+  nodes: readonly WorldNode[],
+  edges: readonly WorldEdge[],
+  namesByNode: readonly ReadonlySet<string>[],
+  degreeByNode: readonly number[],
+): number[] {
+  const matched = new Set<number>();
+  const roadNames = new Set<string>();
+
+  for (const node of nodes) {
+    if (distance(point, [node.x, node.y]) <= signalMatchMetres) {
+      matched.add(node.id);
+    }
+  }
+
+  for (const edge of edges) {
+    let closest: Point | undefined;
+    let closestDistance = Infinity;
+
+    for (let index = 1; index < edge.points.length; index++) {
+      const projection = closestPointOnSegment(point, edge.points[index - 1]!, edge.points[index]!);
+
+      if (projection.distance < closestDistance) {
+        closestDistance = projection.distance;
+        closest = projection.point;
+      }
+    }
+
+    if (closest === undefined || closestDistance > signalMatchMetres) {
+      continue;
+    }
+
+    roadNames.add(edge.name);
+    const fromNode = nodes[edge.from];
+    const toNode = nodes[edge.to];
+
+    if (fromNode && distance(closest, [fromNode.x, fromNode.y]) <= signalMatchMetres) {
+      matched.add(fromNode.id);
+    }
+
+    if (toNode && distance(closest, [toNode.x, toNode.y]) <= signalMatchMetres) {
+      matched.add(toNode.id);
+    }
+  }
+
+  if (roadNames.size === 0) {
+    return [...matched];
+  }
+
+  for (const node of nodes) {
+    if ((degreeByNode[node.id] ?? 0) < 3) {
+      continue;
+    }
+
+    if (distance(point, [node.x, node.y]) > approachMatchMetres) {
+      continue;
+    }
+
+    const names = namesByNode[node.id];
+
+    if (names && sharesRoadName(names, roadNames)) {
+      matched.add(node.id);
+    }
+  }
+
+  return [...matched];
+}
+
+function controlFromSignalTag(tag: string | undefined): IntersectionControlKind | undefined {
+  if (tag === 'traffic_signals') {
+    return 'signals';
+  }
+
+  if (tag === 'stop') {
+    return 'stop';
+  }
+
+  if (tag === 'give_way') {
+    return 'yield';
+  }
+
+  return undefined;
+}
+
+function incidentEdgesByNode(edges: readonly WorldEdge[], nodeCount: number): WorldEdge[][] {
+  const incident: WorldEdge[][] = Array.from({ length: nodeCount }, () => []);
+
+  for (const edge of edges) {
+    incident[edge.from]?.push(edge);
+
+    if (edge.to !== edge.from) {
+      incident[edge.to]?.push(edge);
+    }
+  }
+
+  return incident;
+}
+
+function roadNamesByNode(edges: readonly WorldEdge[], nodeCount: number): Set<string>[] {
+  const names: Set<string>[] = Array.from({ length: nodeCount }, () => new Set<string>());
+
+  for (const edge of edges) {
+    names[edge.from]?.add(edge.name);
+    names[edge.to]?.add(edge.name);
+  }
+
+  return names;
+}
+
+function degreeByNode(incident: readonly (readonly WorldEdge[])[]): number[] {
+  return incident.map((edges, nodeId) => {
+    const neighbors = new Set<number>();
+
+    for (const edge of edges) {
+      neighbors.add(edge.from === nodeId ? edge.to : edge.from);
+    }
+
+    return neighbors.size;
+  });
+}
+
+function heuristicControl(nodeId: number, incidentEdges: readonly WorldEdge[]): IntersectionControlKind | undefined {
+  const approachByNeighbor = new Map<number, { name: string; highway: HighwayType }>();
+
+  for (const edge of incidentEdges) {
+    const neighborId = edge.from === nodeId ? edge.to : edge.from;
+    const current = approachByNeighbor.get(neighborId);
+
+    if (current === undefined || highwayRank[edge.highway] < highwayRank[current.highway]) {
+      approachByNeighbor.set(neighborId, { name: edge.name, highway: edge.highway });
+    }
+  }
+
+  if (approachByNeighbor.size < 3) {
+    return undefined;
+  }
+
+  const highwayByRoad = new Map<string, HighwayType>();
+
+  for (const approach of approachByNeighbor.values()) {
+    const current = highwayByRoad.get(approach.name);
+
+    if (current === undefined || highwayRank[approach.highway] < highwayRank[current]) {
+      highwayByRoad.set(approach.name, approach.highway);
+    }
+  }
+
+  const roadHighways = [...highwayByRoad.values()];
+
+  if (roadHighways.length >= 2 && roadHighways.every((highway) => arterialHighways.has(highway))) {
+    return 'signals';
+  }
+
+  const distinctRanks = new Set(roadHighways.map((highway) => highwayRank[highway]));
+
+  if (distinctRanks.size >= 2) {
+    return 'stop';
+  }
+
+  return 'yield';
+}
+
+function assignControl(
+  assigned: Map<number, { control: IntersectionControlKind; source: IntersectionControlSource }>,
+  nodeId: number,
+  control: IntersectionControlKind,
+  source: IntersectionControlSource,
+): void {
+  const current = assigned.get(nodeId);
+
+  if (current === undefined || controlRank[control] > controlRank[current.control]) {
+    assigned.set(nodeId, { control, source });
+  }
+}
+
+function buildIntersections(
+  nodes: readonly WorldNode[],
+  edges: readonly WorldEdge[],
+  signalsOsm: OsmResponse | undefined,
+): IntersectionControl[] {
+  const assigned = new Map<number, { control: IntersectionControlKind; source: IntersectionControlSource }>();
+  const incident = incidentEdgesByNode(edges, nodes.length);
+  const namesByNode = roadNamesByNode(edges, nodes.length);
+  const degrees = degreeByNode(incident);
+
+  if (signalsOsm === undefined) {
+    console.warn('data/osm/slc-signals.json is absent; intersection control falls back to the road-rank heuristic.');
+  } else {
+    for (const element of signalsOsm.elements) {
+      if (element.type !== 'node' || element.lat === undefined || element.lon === undefined) {
+        continue;
+      }
+
+      const control = controlFromSignalTag(element.tags?.['highway']);
+
+      if (control === undefined) {
+        continue;
+      }
+
+      const point = project({ lat: element.lat, lon: element.lon });
+
+      for (const nodeId of graphNodeIdsForSignal(point, nodes, edges, namesByNode, degrees)) {
+        assignControl(assigned, nodeId, control, 'osm');
+      }
+    }
+  }
+
+  for (const node of nodes) {
+    if (assigned.has(node.id)) {
+      continue;
+    }
+
+    const control = heuristicControl(node.id, incident[node.id] ?? []);
+
+    if (control === undefined) {
+      continue;
+    }
+
+    assignControl(assigned, node.id, control, 'heuristic');
+  }
+
+  return [...assigned.entries()]
+    .map(([nodeId, value]) => ({ nodeId, control: value.control, source: value.source }))
+    .sort((first, second) => first.nodeId - second.nodeId);
+}
+
+function summariseControls(intersections: readonly IntersectionControl[]): string {
+  const controls: readonly IntersectionControlKind[] = ['signals', 'stop', 'yield', 'none'];
+  const sources: readonly IntersectionControlSource[] = ['osm', 'heuristic'];
+
+  return controls
+    .map((control) => {
+      const matching = intersections.filter((intersection) => intersection.control === control);
+      const bySource = sources
+        .map((source) => `${source} ${matching.filter((intersection) => intersection.source === source).length}`)
+        .join(', ');
+
+      return `${control} ${matching.length} (${bySource})`;
+    })
+    .join(', ');
+}
+
+function reportDowntownSignals(edges: readonly WorldEdge[], intersections: readonly IntersectionControl[]): void {
+  const controlByNode = new Map(intersections.map((intersection) => [intersection.nodeId, intersection.control]));
+  const namesByNode = new Map<number, Set<string>>();
+
+  for (const edge of edges) {
+    for (const nodeId of [edge.from, edge.to]) {
+      const names = namesByNode.get(nodeId);
+
+      if (names) {
+        names.add(edge.name);
+      } else {
+        namesByNode.set(nodeId, new Set([edge.name]));
+      }
+    }
+  }
+
+  let crossingCount = 0;
+  let signalCount = 0;
+  const misses: string[] = [];
+
+  for (const [nodeId, names] of namesByNode) {
+    const avenue = downtownAvenues.find((name) => names.has(name));
+    const street = downtownStreets.find((name) => names.has(name));
+
+    if (avenue === undefined || street === undefined) {
+      continue;
+    }
+
+    crossingCount += 1;
+
+    if (controlByNode.get(nodeId) === 'signals') {
+      signalCount += 1;
+    } else if (misses.length < 16) {
+      misses.push(`${avenue} × ${street} node ${nodeId} (${controlByNode.get(nodeId) ?? 'omitted'})`);
+    }
+  }
+
+  console.log(
+    `Downtown crossings: ${signalCount}/${crossingCount} signals (State, Main, West Temple × 100–400 South, North Temple, South Temple).`,
+  );
+
+  if (misses.length > 0) {
+    console.log(`  not signals: ${misses.join('; ')}`);
+  }
+}
+
 function reportGridCoverage(nodes: readonly WorldNode[], edges: readonly WorldEdge[]): void {
   const requiredStreets = [
     'State Street',
@@ -707,42 +1493,61 @@ function reportGridCoverage(nodes: readonly WorldNode[], edges: readonly WorldEd
   );
 }
 
+function countWithAppearance(buildings: readonly Building[], key: 'colour' | 'material' | 'roofShape'): number {
+  return buildings.filter((building) => building[key] !== undefined).length;
+}
+
 function main(): void {
   const roads = readOsm(roadsPath);
   const buildingsOsm = readOsm(buildingsPath);
+  const signalsOsm = readOptionalOsm(signalsPath);
+  const partsOsm = readOptionalOsm(buildingPartsPath);
   const { snapper, draftEdges } = buildDraftEdges(roads);
   console.log(`Raw graph: ${snapper.positions.length} nodes, ${draftEdges.length} directed edges.`);
 
   const { nodes, edges, keptDrafts } = keepLargestComponent(snapper.positions, draftEdges);
   const bounds = computeBounds(nodes);
-  const draftBuildings = buildDraftBuildings(buildingsOsm, bounds);
-  const buildings: Building[] = draftBuildings.map((draft, buildingId) => ({
-    id: buildingId,
-    footprint: draft.footprint.map(roundPoint),
-    height: round2(draft.height),
-    kind: draft.kind,
-    ...(draft.name === undefined ? {} : { name: draft.name }),
-  }));
-  const landmarks = [findVenue(nodes, draftBuildings), findAirport(nodes, edges), findHome(nodes, edges, keptDrafts)];
-  const world: WorldData = { origin, bounds, nodes, edges, buildings, landmarks };
-  const serialized = `${JSON.stringify(world)}\n`;
+  const outlineDrafts = buildDraftBuildings(buildingsOsm, bounds);
+  const partDrafts = buildPartDrafts(partsOsm, bounds, parentBuildings(outlineDrafts));
+  const draftBuildings = [...outlineDrafts, ...partDrafts];
+  const intersections = buildIntersections(nodes, edges, signalsOsm);
+  const landmarks = [findVenue(nodes, outlineDrafts), findAirport(nodes, edges), findHome(nodes, edges, keptDrafts)];
+  let includeRoofColour = true;
+  let buildings = draftBuildings.map((draft, buildingId) => toBuilding(draft, buildingId, includeRoofColour));
+  let world: WorldData = { origin, bounds, nodes, edges, buildings, landmarks, intersections };
+  let serialized = `${JSON.stringify(world)}\n`;
+
+  if (serialized.length > maximumWorldBytes) {
+    console.warn(`World JSON is ${(serialized.length / 1e6).toFixed(2)} MB; dropping roofColour to stay under 1.3 MB.`);
+    includeRoofColour = false;
+    buildings = draftBuildings.map((draft, buildingId) => toBuilding(draft, buildingId, includeRoofColour));
+    world = { origin, bounds, nodes, edges, buildings, landmarks, intersections };
+    serialized = `${JSON.stringify(world)}\n`;
+  }
+
   writeFileSync(outputPath, serialized);
 
   const totalKilometres = edges.reduce((total, edge) => total + edge.length, 0) / 1000;
-  const realHeightCount = draftBuildings.filter((building) => building.hasRealHeight).length;
-  const levelsHeightCount = draftBuildings.filter((building) => building.hasLevelsHeight).length;
+  const realHeightCount = outlineDrafts.filter((building) => building.hasRealHeight).length;
+  const levelsHeightCount = outlineDrafts.filter((building) => building.hasLevelsHeight).length;
   console.log('');
   console.log(`Wrote ${outputPath} (${(serialized.length / 1e6).toFixed(2)} MB)`);
   console.log(`Nodes: ${nodes.length}`);
   console.log(`Edges: ${edges.length} (${totalKilometres.toFixed(2)} km of directed lane-centreline)`);
   console.log(`Bounds: x ${bounds.minX}..${bounds.maxX}, y ${bounds.minY}..${bounds.maxY}`);
-  console.log(`Buildings: ${buildings.length} (${realHeightCount} with a real OSM height tag, ${levelsHeightCount} from building:levels, rest by building type)`);
+  console.log(
+    `Buildings: ${buildings.length} (${outlineDrafts.length} outlines, ${partDrafts.length} parts; ${realHeightCount} outlines with a real OSM height tag, ${levelsHeightCount} from building:levels, rest by building type)`,
+  );
+  console.log(
+    `Appearance and control: ${summariseControls(intersections)}; buildings with colour ${countWithAppearance(buildings, 'colour')}, material ${countWithAppearance(buildings, 'material')}, roofShape ${countWithAppearance(buildings, 'roofShape')}`,
+  );
 
   for (const landmark of landmarks) {
     console.log(`Landmark ${landmark.kind}: "${landmark.label}" at (${landmark.x}, ${landmark.y}), node ${landmark.nodeId}`);
   }
 
   reportGridCoverage(nodes, edges);
+  reportDowntownSignals(edges, intersections);
 }
 
 main();

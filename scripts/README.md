@@ -1,5 +1,10 @@
 # Scripts
 
-- `fetch-osm.ts` — reproduces the OpenStreetMap downloads in `data/osm/` (Overpass API). The data is committed; the demo never calls Overpass.
-- `build-world.ts` — turns `data/osm/*.json` into `public/data/slc-world.json` (types in `src/simulation/types.ts`).
+- `fetch-osm.ts` — reproduces the OpenStreetMap downloads in `data/osm/` (Overpass API). The data is committed; the demo never calls Overpass. Optional names limit the run (`npm run fetch-osm -- data/osm signals building-parts`).
+  - `roads` → `data/osm/slc-roads.json` — drivable highway ways, with geometry.
+  - `building-tags` → `data/osm/slc-buildings-tags.json` — building tags only.
+  - `buildings` → `data/osm/slc-buildings.json` — building footprints, with geometry.
+  - `signals` → `data/osm/slc-signals.json` — nodes tagged `highway=traffic_signals`, `stop`, or `give_way`.
+  - `building-parts` → `data/osm/slc-building-parts.json` — `building:part` ways, with geometry.
+- `build-world.ts` — turns `data/osm/*.json` into `public/data/slc-world.json` (types in `src/simulation/types.ts`). Building appearance (`colour`, `material`, `roofShape`, `roofColour`, `minHeight`, `levels`, `roofLevels`) is copied from OSM tags when those tags exist. Each `building:part` way inside the bounds becomes its own building, with `partOf` set to the building whose footprint contains the part centroid. `intersections` records `signals`, `stop`, or `yield` on graph nodes. An OSM node matches a graph node within 3 m, including when it lies on an edge polyline within 3 m of that node. Salt Lake maps signals and stops on the approach, about 10–25 m before the junction, so a control node that lies within 3 m of a road is also applied to intersection nodes (three or more approaches) of that same road within 30 m. If `data/osm/slc-signals.json` is missing, the build prints a warning and still classifies intersections from road rank alone. Unmatched nodes with three or more distinct approaches use that heuristic: both crossing roads `primary`, `secondary`, or `tertiary` → `signals`; a lower-ranked road meeting a higher rank → `stop`; otherwise `yield`. Dead ends and two-edge pass-throughs are left out.
 - `results.ts` — `npm run results` drives five rides on the SLC graph with the neural and classical drivers, plus a late request that must be declined, and writes `docs/results.md`.

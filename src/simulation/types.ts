@@ -26,12 +26,22 @@ export interface WorldEdge {
   readonly oppositeEdgeId?: number;
 }
 
+export type RoofShape = 'flat' | 'gabled' | 'hipped' | 'pyramidal' | 'dome' | 'other';
+
 export interface Building {
   readonly id: number;
   readonly footprint: readonly Point[];
   readonly height: number;
   readonly kind: string;
   readonly name?: string;
+  readonly colour?: string;
+  readonly material?: string;
+  readonly roofShape?: RoofShape;
+  readonly roofColour?: string;
+  readonly minHeight?: number;
+  readonly levels?: number;
+  readonly roofLevels?: number;
+  readonly partOf?: number;
 }
 
 export type LandmarkKind = 'venue' | 'airport' | 'home';
@@ -52,6 +62,16 @@ export interface WorldBounds {
   readonly maxY: number;
 }
 
+export type IntersectionControlKind = 'signals' | 'stop' | 'yield' | 'none';
+
+export type IntersectionControlSource = 'osm' | 'heuristic';
+
+export interface IntersectionControl {
+  readonly nodeId: number;
+  readonly control: IntersectionControlKind;
+  readonly source: IntersectionControlSource;
+}
+
 export interface WorldData {
   readonly origin: { readonly lat: number; readonly lon: number };
   readonly bounds: WorldBounds;
@@ -59,6 +79,7 @@ export interface WorldData {
   readonly edges: readonly WorldEdge[];
   readonly buildings: readonly Building[];
   readonly landmarks: readonly Landmark[];
+  readonly intersections?: readonly IntersectionControl[];
 }
 
 export interface CarState {

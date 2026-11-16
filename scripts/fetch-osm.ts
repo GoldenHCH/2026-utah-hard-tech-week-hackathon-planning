@@ -28,6 +28,14 @@ const downloads: Record<string, OverpassDownload> = {
     fileName: 'slc-buildings.json',
     query: `[out:json][timeout:90]; way["building"](${boundingBox}); out geom;`,
   },
+  signals: {
+    fileName: 'slc-signals.json',
+    query: `[out:json][timeout:90]; node["highway"~"^(traffic_signals|stop|give_way)$"](${boundingBox}); out;`,
+  },
+  'building-parts': {
+    fileName: 'slc-building-parts.json',
+    query: `[out:json][timeout:90]; way["building:part"](${boundingBox}); out geom;`,
+  },
 };
 
 function wait(milliseconds: number): Promise<void> {
