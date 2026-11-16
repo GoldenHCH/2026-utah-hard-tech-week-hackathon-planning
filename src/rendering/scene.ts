@@ -1,13 +1,15 @@
 import {
   ACESFilmicToneMapping,
-  Color,
+  CanvasTexture,
   DirectionalLight,
   Fog,
   HemisphereLight,
+  LinearFilter,
   Mesh,
   MeshLambertMaterial,
   PlaneGeometry,
   Scene,
+  SRGBColorSpace,
   Vector3,
   WebGLRenderer,
 } from 'three';
@@ -15,8 +17,8 @@ import { CSS2DRenderer } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
 import type { WorldBounds } from '../simulation/types';
 import { worldBoundsCenter, worldBoundsRadius } from './coordinates';
 
-const SKY_COLOR = 0xbfd6ea;
-const GROUND_COLOR = 0x777c6c;
+const FOG_COLOR = 0xd5c8b8;
+const GROUND_COLOR = 0x7a7468;
 
 export const GROUND_LAYER_RENDER_ORDER = -100;
 
@@ -46,14 +48,14 @@ export function createSceneContext(container: HTMLElement, bounds: WorldBounds):
   container.appendChild(labelRenderer.domElement);
 
   const scene = new Scene();
-  scene.background = new Color(SKY_COLOR);
-  scene.fog = new Fog(SKY_COLOR, worldRadius * 1.3, worldRadius * 5);
+  scene.background = createSkyBackground();
+  scene.fog = new Fog(FOG_COLOR, worldRadius * 1.3, worldRadius * 5);
 
-  const hemisphereLight = new HemisphereLight(0xe4f0ff, 0x6d6656, 1.5);
+  const hemisphereLight = new HemisphereLight(0xfff1e2, 0x8a7764, 1.32);
   scene.add(hemisphereLight);
 
-  const sunLight = new DirectionalLight(0xfff0dc, 2.2);
-  sunLight.position.set(-0.45, 1, 0.3).multiplyScalar(worldRadius);
+  const sunLight = new DirectionalLight(0xffd7a8, 2.4);
+  sunLight.position.set(-0.52, 0.92, 0.28).multiplyScalar(worldRadius);
   sunLight.target.position.copy(worldCenter);
   scene.add(sunLight, sunLight.target);
 
@@ -69,4 +71,32 @@ export function createSceneContext(container: HTMLElement, bounds: WorldBounds):
   scene.add(ground);
 
   return { renderer, labelRenderer, scene, ground, worldCenter, worldRadius };
+}
+
+function createSkyBackground(): CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 2;
+  canvas.height = 512;
+  const context = canvas.getContext('2d');
+
+  if (!context) {
+    throw new Error('Could not create the sky gradient.');
+  }
+
+  const gradient = context.createLinearGradient(0, 0, 0, canvas.height);
+  gradient.addColorStop(0, '#8eb6dc');
+  gradient.addColorStop(0.42, '#c5d7e8');
+  gradient.addColorStop(0.74, '#e6d4c3');
+  gradient.addColorStop(1, '#d8c4b0');
+  context.fillStyle = gradient;
+  context.fillRect(0, 0, canvas.width, canvas.height);
+
+  const texture = new CanvasTexture(canvas);
+  texture.colorSpace = SRGBColorSpace;
+  texture.magFilter = LinearFilter;
+  texture.minFilter = LinearFilter;
+  texture.generateMipmaps = false;
+  texture.name = 'sky-gradient';
+
+  return texture;
 }
