@@ -1,6 +1,7 @@
 import { computeControl } from './controller';
 import { buildTripPath, locateOnEdge, poseAtLocation } from './path';
 import { planTrip } from './planner';
+import { predictSignalDelaySeconds } from './signal-delay';
 import { buildSpeedProfile, predictTravelTimeSeconds } from './speed';
 import { stepVehicle } from './vehicle';
 import { defaultVehicleParameters } from './types';
@@ -323,7 +324,7 @@ export class RideDriver {
       tracking: { nearestIndex: 0 },
       destination: to,
       destinationPose: poseAtLocation(this.config.graph, to),
-      predictedSeconds: predictTravelTimeSeconds(path, profile),
+      predictedSeconds: predictTravelTimeSeconds(path, profile) + predictSignalDelaySeconds(this.config.graph, trip),
     };
   }
 
