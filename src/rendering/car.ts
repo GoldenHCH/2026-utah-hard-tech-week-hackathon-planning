@@ -1,4 +1,5 @@
 import { BoxGeometry, Color, DoubleSide, Group, Mesh, MeshBasicMaterial, MeshLambertMaterial, RingGeometry } from 'three';
+import type { Material, Object3D } from 'three';
 import type { CarState } from '../simulation/types';
 import { ROBOTAXI_COLOR_HEX, ROBOTAXI_MODEL_FILE, vehicleModelUrl } from './vehicles/catalog';
 import { loadBakedVehicle } from './vehicles/geometry';
@@ -14,6 +15,7 @@ const BODY_HEIGHT = 0.8;
 const BODY_CLEARANCE = 0.15;
 const CABIN_HEIGHT = CAR_HEIGHT - BODY_HEIGHT - BODY_CLEARANCE;
 const ROBOTAXI_COLOR = new Color(ROBOTAXI_COLOR_HEX);
+const disposedCars = new WeakSet<Group>();
 
 export function createCarMesh(): Group {
   const car = new Group();
@@ -49,6 +51,16 @@ export function applyCarStateToMesh(car: Group, state: CarState): void {
   car.rotation.y = state.heading;
 }
 
+export function disposeCarMesh(car: Group): void {
+  disposedCars.add(car);
+  car.parent?.remove(car);
+
+  for (const child of [...car.children]) {
+    car.remove(child);
+    disposeMesh(child);
+  }
+}
+
 export function setCarHaloVisible(car: Group, visible: boolean): void {
   const halo = car.getObjectByName(HALO_NAME);
 
@@ -63,6 +75,12 @@ async function mountRobotaxi(car: Group): Promise<void> {
       targetLength: CAR_LENGTH,
       paintColor: ROBOTAXI_COLOR,
     });
+
+    if (isAbandoned(car)) {
+      geometry.dispose();
+      return;
+    }
+
     const model = new Mesh(geometry, new MeshLambertMaterial({ vertexColors: true, side: DoubleSide }));
     model.name = 'car-model';
     removePlaceholders(car);
@@ -72,21 +90,28 @@ async function mountRobotaxi(car: Group): Promise<void> {
   }
 }
 
+function isAbandoned(car: Group): boolean {
+  return disposedCars.has(car) || !car.children.some((child) => child.name === PLACEHOLDER_NAME);
+}
+
 function removePlaceholders(car: Group): void {
   const placeholders = car.children.filter((child) => child.name === PLACEHOLDER_NAME);
 
   for (const placeholder of placeholders) {
     car.remove(placeholder);
+    disposeMesh(placeholder);
+  }
+}
 
-    if (!(placeholder instanceof Mesh)) {
-      continue;
-    }
+function disposeMesh(object: Object3D): void {
+  if (!(object instanceof Mesh)) {
+    return;
+  }
 
-    placeholder.geometry.dispose();
-    const material = placeholder.material;
+  object.geometry.dispose();
+  const materials: Material[] = Array.isArray(object.material) ? object.material : [object.material];
 
-    if (!Array.isArray(material)) {
-      material.dispose();
-    }
+  for (const material of materials) {
+    material.dispose();
   }
 }

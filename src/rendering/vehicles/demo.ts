@@ -22,6 +22,8 @@ import type { NpcVehicleRenderState, TrafficLightPhase, TrafficLightRenderState 
 
 const DEMO_CAR_COUNT = 60;
 const DEMO_SIGNAL_COUNT = 20;
+const DEMO_APPROACH_HEADING = 0.38;
+const SIGNAL_FACING = DEMO_APPROACH_HEADING + Math.PI;
 const SIGNAL_PHASES: readonly TrafficLightPhase[] = ['red', 'green', 'yellow', 'green', 'off', 'red', 'green', 'yellow'];
 
 export interface FleetDemoHandle {
@@ -208,7 +210,7 @@ function createDemoLights(): TrafficLightRenderState[] {
         id: index,
         x: 7.5,
         y,
-        heading: 0.38,
+        heading: SIGNAL_FACING,
         phase: 'off',
         kind: 'stop',
       });
@@ -219,7 +221,7 @@ function createDemoLights(): TrafficLightRenderState[] {
       id: index,
       x: 3.2,
       y,
-      heading: 0.38,
+      heading: SIGNAL_FACING,
       phase: SIGNAL_PHASES[index % SIGNAL_PHASES.length] ?? 'red',
     });
   }

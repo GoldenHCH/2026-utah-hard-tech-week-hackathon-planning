@@ -10,6 +10,8 @@ const UP_AXIS = new Vector3(0, 1, 0);
 
 const vehicleColors = VEHICLE_COLOR_HEXES.map((hex) => new Color(hex));
 
+let capacityWarned = false;
+
 export interface VehicleFleetRenderer {
   readonly group: Group;
   readonly ready: Promise<void>;
@@ -83,6 +85,7 @@ export function createVehicleFleetRenderer(): VehicleFleetRenderer {
       const used = bucketCounts[bodyIndex] ?? 0;
 
       if (used >= FLEET_INSTANCE_CAPACITY) {
+        warnCapacity();
         continue;
       }
 
@@ -135,6 +138,15 @@ export function createVehicleFleetRenderer(): VehicleFleetRenderer {
       }
     }
   }
+}
+
+function warnCapacity(): void {
+  if (capacityWarned) {
+    return;
+  }
+
+  capacityWarned = true;
+  console.warn(`More than ${FLEET_INSTANCE_CAPACITY} NPC vehicles of one body type; the extra ones are not drawn.`);
 }
 
 function createFleetMesh(geometry: InstancedMesh['geometry'], material: MeshLambertMaterial, name: string): InstancedMesh {

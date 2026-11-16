@@ -21,7 +21,7 @@ export const TRAFFIC_LIGHT_CAPACITY = 256;
 
 const SIGNAL_HEAD_Y = 4.62;
 const SIGNAL_HEAD_Z = 2.35;
-const LAMP_FORWARD_X = -0.2;
+const LAMP_FORWARD_X = 0.2;
 const LAMP_SPACING = 0.3;
 const RED_Y = SIGNAL_HEAD_Y + LAMP_SPACING;
 const YELLOW_Y = SIGNAL_HEAD_Y;
@@ -46,11 +46,16 @@ const LAMP_PLACEMENTS = [
 ];
 const UP_AXIS = new Vector3(0, 1, 0);
 
+let capacityWarned = false;
+
 export interface TrafficLightRenderer {
   readonly group: Group;
   update(lights: readonly TrafficLightRenderState[]): void;
 }
 
+// heading is the direction the signal faces drivers (their approach heading + PI), matching T4 SignalHeadState.heading.
+// After the yaw, lamp and stop faces look along local +X and the mast arm reaches over the lanes along local +Z
+// from a pole on the right-hand kerb.
 export function createTrafficLightRenderer(): TrafficLightRenderer {
   const group = new Group();
   group.name = 'traffic-lights';
@@ -89,6 +94,7 @@ export function createTrafficLightRenderer(): TrafficLightRenderer {
 
         if (light.kind === 'stop') {
           if (stopCount >= TRAFFIC_LIGHT_CAPACITY) {
+            warnCapacity();
             continue;
           }
 
@@ -99,6 +105,7 @@ export function createTrafficLightRenderer(): TrafficLightRenderer {
         }
 
         if (signalCount >= TRAFFIC_LIGHT_CAPACITY) {
+          warnCapacity();
           continue;
         }
 
@@ -121,6 +128,15 @@ export function createTrafficLightRenderer(): TrafficLightRenderer {
       hideTail(lampMesh, lampCount);
     },
   };
+}
+
+function warnCapacity(): void {
+  if (capacityWarned) {
+    return;
+  }
+
+  capacityWarned = true;
+  console.warn(`More than ${TRAFFIC_LIGHT_CAPACITY} traffic lights of one kind; the extra ones are not drawn.`);
 }
 
 function createInstances(geometry: BufferGeometry, material: MeshLambertMaterial | MeshBasicMaterial, name: string): InstancedMesh {
@@ -215,9 +231,9 @@ function buildSignalGeometry(): BufferGeometry {
 
   for (const lampY of [RED_Y, YELLOW_Y, GREEN_Y]) {
     const socket = new SphereGeometry(0.08, 12, 8);
-    socket.translate(LAMP_FORWARD_X + 0.04, lampY, SIGNAL_HEAD_Z);
+    socket.translate(LAMP_FORWARD_X - 0.04, lampY, SIGNAL_HEAD_Z);
     const visor = new BoxGeometry(0.2, 0.045, 0.28);
-    visor.translate(LAMP_FORWARD_X - 0.02, lampY + 0.14, SIGNAL_HEAD_Z);
+    visor.translate(LAMP_FORWARD_X + 0.02, lampY + 0.14, SIGNAL_HEAD_Z);
     parts.push(paintGeometry(socket, SOCKET_COLOR), paintGeometry(visor, VISOR_COLOR));
   }
 
@@ -229,10 +245,10 @@ function buildStopSignGeometry(): BufferGeometry {
   pole.translate(0, 1.1, 0);
   const border = new CylinderGeometry(0.52, 0.52, 0.04, 8, 1, false, Math.PI / 8);
   border.rotateZ(Math.PI / 2);
-  border.translate(-0.005, 2.15, 0);
+  border.translate(0.005, 2.15, 0);
   const face = new CylinderGeometry(0.38, 0.38, 0.07, 8, 1, false, Math.PI / 8);
   face.rotateZ(Math.PI / 2);
-  face.translate(-0.035, 2.15, 0);
+  face.translate(0.035, 2.15, 0);
 
   return mergeParts([
     paintGeometry(pole, STOP_POLE_COLOR),

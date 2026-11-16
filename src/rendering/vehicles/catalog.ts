@@ -1,4 +1,4 @@
-export const VEHICLE_MODEL_DIRECTORY = '/models/vehicles';
+export const VEHICLE_MODEL_DIRECTORY = 'models/vehicles';
 
 export const ROBOTAXI_MODEL_FILE = 'taxi.glb';
 
@@ -32,6 +32,13 @@ export const VEHICLE_COLOR_HEXES = [
   0x14b8a6,
 ] as const;
 
+interface ViteImportMeta extends ImportMeta {
+  readonly env?: { readonly BASE_URL?: string };
+}
+
 export function vehicleModelUrl(fileName: string): string {
-  return `${VEHICLE_MODEL_DIRECTORY}/${fileName}`;
+  const base = (import.meta as ViteImportMeta).env?.BASE_URL || '/';
+  const prefix = base.endsWith('/') ? base : `${base}/`;
+
+  return `${prefix}${VEHICLE_MODEL_DIRECTORY}/${fileName}`;
 }
