@@ -30,6 +30,8 @@ export interface CrossingEntry {
   road: number;
   hold: number;
   clear: number;
+  enter: number;
+  exit: number;
 }
 
 export interface Crossing {
@@ -658,6 +660,8 @@ function crossingEntries(network: RoadNetwork, road: EdgeGeometry, group: number
       road: group,
       hold: at - reach - frontReachMetres,
       clear: at + reach + rearOverhangMetres,
+      enter: at - reach,
+      exit: at + reach,
     };
   });
 }

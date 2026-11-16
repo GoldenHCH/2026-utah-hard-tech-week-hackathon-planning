@@ -11,6 +11,7 @@ import type {
   IRoadGraph,
   IRoadLocation,
   ISpeedProfile,
+  ITripFound,
   ITrackingState,
   IVehicleParameters,
   IVehicleState,
@@ -43,6 +44,7 @@ export interface IRideDriverConfig {
   returnBufferSeconds: number;
   vehicleParameters: IVehicleParameters;
   controlPolicy: ControlPolicy;
+  predictExtraDelaySeconds: (trip: ITripFound) => number;
 }
 
 export interface ILegPrediction {
@@ -75,6 +77,7 @@ export interface IRideTick {
 }
 
 interface IActiveLeg {
+  edgeIds: readonly string[];
   path: IDrivablePath;
   profile: ISpeedProfile;
   tracking: ITrackingState;
@@ -114,6 +117,7 @@ export class RideDriver {
       returnBufferSeconds: 300,
       vehicleParameters: defaultVehicleParameters,
       controlPolicy: computeControl,
+      predictExtraDelaySeconds: () => 0,
       ...config,
     };
     this.timeSeconds = this.config.windowOpensAtSeconds;
@@ -149,6 +153,10 @@ export class RideDriver {
 
   public getActivePath(): IDrivablePath | null {
     return this.activeLeg?.path ?? null;
+  }
+
+  public getActiveRouteEdgeIds(): readonly string[] | null {
+    return this.activeLeg?.edgeIds ?? null;
   }
 
   public requestRide(request: IRideRequest): IRideDecision {
@@ -318,12 +326,13 @@ export class RideDriver {
     const profile = buildSpeedProfile(path, startSpeedMps, { maxSpeedMps: this.config.vehicleParameters.maxSpeed });
 
     return {
+      edgeIds: trip.edgeIds,
       path,
       profile,
       tracking: { nearestIndex: 0 },
       destination: to,
       destinationPose: poseAtLocation(this.config.graph, to),
-      predictedSeconds: predictTravelTimeSeconds(path, profile),
+      predictedSeconds: predictTravelTimeSeconds(path, profile) + this.config.predictExtraDelaySeconds(trip),
     };
   }
 

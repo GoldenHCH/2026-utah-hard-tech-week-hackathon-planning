@@ -76,3 +76,16 @@ export interface TrafficMetrics {
   redLightEntryCount: number;
   emergencyBrakeCount: number;
 }
+
+export interface CrossingZoneEntry {
+  edgeId: number;
+  road: number;
+  enterDistance: number;
+  exitDistance: number;
+}
+
+export interface CrossingZone {
+  x: number;
+  y: number;
+  entries: readonly CrossingZoneEntry[];
+}

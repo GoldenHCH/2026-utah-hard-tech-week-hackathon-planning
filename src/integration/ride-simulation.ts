@@ -4,8 +4,11 @@ import { classicalPolicyDescriptor } from '../autonomy/learned/policy';
 import { createSafeguardedPolicy } from '../autonomy/learned/safety';
 import type { DriverKind, IControlPolicyDescriptor, IDriverStatus, ISafeguardedPolicy } from '../autonomy/learned/types';
 import { RideDriver } from '../autonomy/ride';
+import { predictSignalDelaySeconds } from '../autonomy/signal-delay';
+import { createTrafficGovernor } from '../autonomy/traffic-governor';
+import type { ITrafficGovernor, ITrafficGovernorState } from '../autonomy/traffic-governor';
 import type { IRideDecision, ITimelineEntry, RideState } from '../autonomy/ride';
-import type { IRoadGraph, IRoadLocation } from '../autonomy/types';
+import type { IRoadGraph, IRoadLocation, ITripFound } from '../autonomy/types';
 import { createTrafficSystem } from '../simulation/traffic';
 import type { TrafficSystem } from '../simulation/traffic';
 import type { CarState, Point } from '../simulation/types';
@@ -101,6 +104,7 @@ export class RideSimulation {
   private selectedDriverKind: DriverKind = 'classical';
   private activeDescriptor: IControlPolicyDescriptor = classicalPolicyDescriptor;
   private safeguardedPolicy: ISafeguardedPolicy | null = null;
+  private governor: ITrafficGovernor | null = null;
   private driverChangePending = false;
   private timeScale: TimeScale;
   private accumulatorSeconds = 0;
@@ -137,6 +141,14 @@ export class RideSimulation {
 
   public getTraffic(): TrafficSystem | null {
     return this.traffic;
+  }
+
+  public getTrafficLink(): RobotaxiTrafficLink | null {
+    return this.trafficLink;
+  }
+
+  public getGovernorState(): ITrafficGovernorState | null {
+    return this.governor?.getState() ?? null;
   }
 
   public getTimeScale(): TimeScale {
@@ -293,10 +305,17 @@ export class RideSimulation {
       this.activeDescriptor = neural;
       this.safeguardedPolicy = createSafeguardedPolicy(neural.policy, classicalPolicyDescriptor.policy, {
         locateStreetName: (point) => this.world.nearestEdge([point.x, point.y]).edge.name || unnamedStreetLabel,
+        isIntentionalStop: () => this.governor?.isIntentionalStop() ?? false,
         onFallback: (event) =>
           console.warn(`Safety fallback: classical controller took over on ${event.streetName} (${event.reason})`),
       });
     }
+
+    const basePolicy = this.safeguardedPolicy?.policy ?? classicalPolicyDescriptor.policy;
+    const trafficLink = this.trafficLink;
+    this.governor = trafficLink
+      ? createTrafficGovernor(basePolicy, (vehicle) => trafficLink.sense(vehicle, this.driver.getActiveRouteEdgeIds()))
+      : null;
 
     return new RideDriver({
       graph: this.graph,
@@ -305,7 +324,8 @@ export class RideSimulation {
       windowClosesAtSeconds: this.options.windowClosesAtSeconds,
       boardingWaitSeconds: this.options.boardingWaitSeconds,
       returnBufferSeconds: this.options.returnBufferSeconds,
-      controlPolicy: this.safeguardedPolicy?.policy ?? classicalPolicyDescriptor.policy,
+      controlPolicy: this.governor?.policy ?? basePolicy,
+      ...(trafficLink ? { predictExtraDelaySeconds: (trip: ITripFound) => predictSignalDelaySeconds(this.graph, trip) } : {}),
     });
   }
 

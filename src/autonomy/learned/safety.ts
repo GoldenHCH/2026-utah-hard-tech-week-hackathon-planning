@@ -67,7 +67,10 @@ export function createSafeguardedPolicy(
       distanceAlongPathMeters: output.distanceAlongPathMeters,
       crossTrackErrorMeters: output.crossTrackErrorMeters,
     });
-    const isStalled = vehicle.speed < options.stallSpeedMps && output.remainingDistanceMeters > options.stallMinRemainingMeters;
+    const isStalled =
+      vehicle.speed < options.stallSpeedMps &&
+      output.remainingDistanceMeters > options.stallMinRemainingMeters &&
+      !(options.isIntentionalStop?.() ?? false);
     stalledTicks = isStalled ? stalledTicks + 1 : 0;
     const reason =
       describeCommandProblem(output, vehicleParameters) ??

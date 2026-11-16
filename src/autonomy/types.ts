@@ -4,6 +4,7 @@ export interface IPoint {
 }
 
 export interface IRoadNode {
+  control?: { kind: 'signals' | 'stop' | 'yield' | 'none' };
   id: string;
   x: number;
   y: number;

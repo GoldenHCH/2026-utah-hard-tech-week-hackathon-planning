@@ -42,8 +42,13 @@ export function buildRoadGraph(world: World): IRoadGraph {
     lanes: edge.lanes,
     width: edge.width,
   }));
+  const controlsByNode = new Map(world.data.intersections?.map((intersection) => [intersection.nodeId, intersection.control]));
   const graph: IRoadGraph = {
-    nodes: world.data.nodes.map((node) => ({ id: String(node.id), x: node.x, y: node.y })),
+    nodes: world.data.nodes.map((node) => {
+      const kind = controlsByNode.get(node.id);
+
+      return { id: String(node.id), x: node.x, y: node.y, ...(kind === undefined ? {} : { control: { kind } }) };
+    }),
     edges,
   };
   graphByWorld.set(world, graph);

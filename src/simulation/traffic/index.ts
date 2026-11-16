@@ -1,5 +1,7 @@
 export { createTrafficSystem, TrafficSystem } from './traffic-system';
 export type {
+  CrossingZone,
+  CrossingZoneEntry,
   ExternalVehicle,
   LookAheadLead,
   LookAheadQuery,

@@ -141,6 +141,8 @@ export function createTrafficGovernor(
   const policy: ControlPolicy = (vehicle, path, profile, tracking, vehicleParameters) => {
     const situation = sense(vehicle, path);
     const limit = situation ? limitFor(vehicle, situation, vehicleParameters) : null;
+    const holdingBeforeInner = limit !== null && limit.accelerationMps2 < parameters.holdingAccelerationMps2;
+    state = { cause: holdingBeforeInner && limit ? limit.cause : null, holding: holdingBeforeInner, limitMps2: limit?.accelerationMps2 ?? Number.POSITIVE_INFINITY, situation };
     const output = inner(vehicle, path, profile, tracking, vehicleParameters);
     const governed = limit !== null && limit.accelerationMps2 < output.command.acceleration;
     const holding = limit !== null && (governed || limit.accelerationMps2 < parameters.holdingAccelerationMps2);

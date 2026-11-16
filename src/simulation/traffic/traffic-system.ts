@@ -35,6 +35,7 @@ import type { Rng } from './rng';
 import { buildSignalSystem, phaseAt, readIntersectionHints } from './signals';
 import type { ApproachKind, SignalSystem } from './signals';
 import type {
+  CrossingZone,
   ExternalVehicle,
   LookAheadQuery,
   LookAheadResult,
@@ -63,6 +64,9 @@ interface TrackedExternal {
   dwellNode: number;
   dwellTime: number;
   satisfiedNodes: Set<number>;
+  key: number;
+  lookRoute: number[];
+  deniedCrossings: Set<number>;
 }
 
 interface Gate {
@@ -173,6 +177,7 @@ export class TrafficSystem {
   private readonly _crossingsByEdge = new Map<number, CrossingRef[]>();
   private _crossingHolders: Set<number>[] = [];
   private _crossingQueues: number[][] = [];
+  private _nextExternalKey = -1;
 
   public constructor(world: World, options: TrafficSystemOptions) {
     const geometry = geometryFor(world);
@@ -272,6 +277,11 @@ export class TrafficSystem {
     const fromKerb = Math.max(0, originEdge.laneOffsets.length - 1 - originLane);
     const horizon = Math.max(0, query.horizonMeters);
     const route = this._routeFrom(query);
+
+    if (matched) {
+      matched.lookRoute = route;
+    }
+
     const lanes: number[] = [];
     const offsets: number[] = [];
     let travelled = 0;
@@ -297,6 +307,10 @@ export class TrafficSystem {
 
       const fromDistance = routeIndex === 0 ? query.distanceAlongEdge : 0;
 
+      if (!result.stopReason && matched) {
+        this._considerCrossing(result, edge, matched, fromDistance, travelled, horizon);
+      }
+
       if (!result.stopReason) {
         this._considerStop(result, edge, lanes[routeIndex] ?? 0, route[routeIndex + 1], fromDistance, travelled, horizon, matched);
       }
@@ -311,6 +325,19 @@ export class TrafficSystem {
     result.leadVehicle = this._leadOnRoute(route, offsets, query.distanceAlongEdge, horizon, origin, matched);
 
     return result;
+  }
+
+  public crossings(): readonly CrossingZone[] {
+    return this._junctions.crossings.map((crossing) => ({
+      x: crossing.x,
+      y: crossing.y,
+      entries: crossing.entries.map((entry) => ({
+        edgeId: this._network.edges[entry.edge]?.id ?? -1,
+        road: entry.road,
+        enterDistance: entry.enter,
+        exitDistance: entry.exit,
+      })),
+    }));
   }
 
   public reset(seed?: number): void {
@@ -329,6 +356,7 @@ export class TrafficSystem {
       track.dwellNode = -1;
       track.dwellTime = 0;
       track.satisfiedNodes.clear();
+      track.deniedCrossings.clear();
     }
 
     this._npcs = this._spawn();
@@ -668,6 +696,8 @@ export class TrafficSystem {
       }
     }
 
+    this._addExternalApproaches(approaches);
+
     approaches.forEach((list, crossing) => {
       const holders = this._crossingHolders[crossing] ?? new Set<number>();
       const queue = this._crossingQueues[crossing] ?? [];
@@ -676,9 +706,9 @@ export class TrafficSystem {
 
       for (const holder of [...holders]) {
         const approach = list.find((candidate) => candidate.npc === holder);
-        const npc = this._npcs[holder];
+        const speed = this._approachSpeed(holder);
 
-        if (!approach || !npc || (approach.hold > 0.5 && npc.speed < stoppedSpeedMps)) {
+        if (!approach || speed === null || (approach.hold > 0.5 && speed < stoppedSpeedMps)) {
           holders.delete(holder);
         } else {
           occupied.add(approach.road);
@@ -699,13 +729,13 @@ export class TrafficSystem {
       const pending = list.filter((approach) => !holders.has(approach.npc)).sort((first, second) => first.hold - second.hold || first.npc - second.npc);
 
       for (const approach of pending) {
-        const npc = this._npcs[approach.npc];
+        const speed = this._approachSpeed(approach.npc);
 
-        if (!npc) {
+        if (speed === null) {
           continue;
         }
 
-        const committed = approach.hold <= 0.05 || (npc.speed * npc.speed) / (2 * approach.hold) > releaseDecel;
+        const committed = approach.hold <= 0.05 || (speed * speed) / (2 * approach.hold) > releaseDecel;
         const otherHeld = [...occupied].some((road) => road !== approach.road);
         const place = queue.indexOf(approach.npc);
         const ahead = place < 0 ? queue : queue.slice(0, place);
@@ -722,13 +752,98 @@ export class TrafficSystem {
           continue;
         }
 
-        holds[approach.npc] = Math.min(holds[approach.npc] ?? Number.POSITIVE_INFINITY, approach.hold);
+        if (approach.npc < 0) {
+          this._externalByKey(approach.npc)?.deniedCrossings.add(crossing);
+        } else {
+          holds[approach.npc] = Math.min(holds[approach.npc] ?? Number.POSITIVE_INFINITY, approach.hold);
+        }
 
         if (place < 0) {
           queue.push(approach.npc);
         }
       }
     });
+  }
+
+  private _addExternalApproaches(approaches: CrossingApproach[][]): void {
+    for (const external of this._externals) {
+      external.deniedCrossings.clear();
+
+      if (!external.projected) {
+        continue;
+      }
+
+      const window = Math.max(25, (external.speed * external.speed) / 4 + 15);
+      const routeStart = external.lookRoute.indexOf(external.edgeIndex);
+      const edges = routeStart < 0 ? [external.edgeIndex] : external.lookRoute.slice(routeStart);
+      const seen = new Set<number>();
+      let base = -external.distance;
+
+      for (const edgeIndex of edges) {
+        const edge = this._network.edges[edgeIndex];
+
+        if (!edge || base > gateLookMetres) {
+          break;
+        }
+
+        for (const ref of this._crossingsByEdge.get(edgeIndex) ?? []) {
+          const hold = base + ref.entry.hold;
+          const clear = base + ref.entry.clear;
+
+          if (seen.has(ref.crossing) || clear <= 0) {
+            continue;
+          }
+
+          seen.add(ref.crossing);
+
+          if (hold <= window) {
+            approaches[ref.crossing]?.push({ npc: external.key, road: ref.entry.road, hold, clear });
+          }
+        }
+
+        base += edge.length;
+      }
+    }
+  }
+
+  private _approachSpeed(key: number): number | null {
+    if (key < 0) {
+      return this._externalByKey(key)?.speed ?? null;
+    }
+
+    return this._npcs[key]?.speed ?? null;
+  }
+
+  private _externalByKey(key: number): TrackedExternal | undefined {
+    return this._externals.find((external) => external.key === key);
+  }
+
+  private _considerCrossing(
+    result: LookAheadResult,
+    edge: EdgeGeometry,
+    matched: TrackedExternal,
+    fromDistance: number,
+    travelled: number,
+    horizon: number,
+  ): void {
+    if (matched.deniedCrossings.size === 0) {
+      return;
+    }
+
+    for (const ref of this._crossingsByEdge.get(edge.index) ?? []) {
+      if (!matched.deniedCrossings.has(ref.crossing)) {
+        continue;
+      }
+
+      const along = travelled + ref.entry.hold + frontReachMetres - fromDistance;
+
+      if (along >= -0.25 && along <= horizon) {
+        result.stopReason = 'yield';
+        result.stopLineDistance = Math.max(0, along);
+
+        return;
+      }
+    }
   }
 
   private _holdBeyond(index: number, npc: NpcVehicle, gate: Gate): number {
@@ -1654,7 +1769,15 @@ export class TrafficSystem {
         dwellNode: -1,
         dwellTime: 0,
         satisfiedNodes: new Set<number>(),
+        key: this._nextExternalKey,
+        lookRoute: [],
+        deniedCrossings: new Set<number>(),
       };
+
+      if (track.key === this._nextExternalKey) {
+        this._nextExternalKey -= 1;
+      }
+
       track.x = vehicle.x;
       track.y = vehicle.y;
       track.heading = vehicle.heading;
