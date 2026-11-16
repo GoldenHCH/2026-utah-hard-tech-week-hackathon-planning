@@ -31,6 +31,7 @@ export class Hud {
   readonly driverControlRoot = requireElement<HTMLElement>('#driver-control');
   private readonly statusOverlay = requireElement<HTMLDivElement>('#status-overlay');
   private readonly viewValue = requireElement<HTMLElement>('#hud-view');
+  private readonly npcCountValue = requireElement<HTMLElement>('#hud-npc-count');
   private readonly fpsValue = requireElement<HTMLElement>('#hud-fps');
   private readonly clockValue = requireElement<HTMLElement>('#hud-clock');
   private readonly timeScaleValue = requireElement<HTMLElement>('#hud-time-scale');
@@ -96,6 +97,10 @@ export class Hud {
 
   setFramesPerSecond(framesPerSecond: number): void {
     this.fpsValue.textContent = String(Math.round(framesPerSecond));
+  }
+
+  public setNpcCount(count: number): void {
+    this.setText(this.npcCountValue, String(count));
   }
 
   setTelemetry(telemetry: TelemetryView, clockSecondsOfDay: number): void {

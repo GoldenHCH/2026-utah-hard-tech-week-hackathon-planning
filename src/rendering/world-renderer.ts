@@ -11,6 +11,9 @@ import type { RideOverlay } from './ride-overlay';
 import { attachGroundPicker } from './ground-picker';
 import { createRoadNetwork } from './roads';
 import { createSceneContext } from './scene';
+import { createTrafficLightRenderer } from './traffic-lights';
+import { createVehicleFleetRenderer } from './vehicles/fleet';
+import type { NpcVehicleRenderState, TrafficLightRenderState } from './vehicles/types';
 
 const KEY_TO_CAMERA_MODE: Record<string, CameraMode> = {
   Digit1: 'orbit',
@@ -27,6 +30,8 @@ export interface WorldRendererOptions {
   readonly world: WorldData;
   readonly carState: CarState;
   readonly hud: Hud;
+  readonly getNpcVehicles?: () => readonly NpcVehicleRenderState[];
+  readonly getTrafficLights?: () => readonly TrafficLightRenderState[];
   readonly onGroundTap?: (point: Point) => void;
   readonly onFrame?: (deltaSeconds: number) => void;
 }
@@ -41,6 +46,8 @@ export function startWorldRenderer({
   world,
   carState,
   hud,
+  getNpcVehicles,
+  getTrafficLights,
   onGroundTap,
   onFrame,
 }: WorldRendererOptions): WorldRendererHandle {
@@ -54,6 +61,13 @@ export function startWorldRenderer({
   const carMesh = createCarMesh();
   applyCarStateToMesh(carMesh, carState);
   scene.add(carMesh);
+
+  const fleet = createVehicleFleetRenderer();
+  const trafficLights = createTrafficLightRenderer();
+  scene.add(fleet.group, trafficLights.group);
+  void fleet.ready.catch((error: unknown) => {
+    console.error('NPC fleet failed to load.', error);
+  });
 
   const graphOverlay = createGraphOverlay(world);
   scene.add(graphOverlay);
@@ -121,6 +135,10 @@ export function startWorldRenderer({
     previousFrameTime = frameTime;
 
     onFrame?.(deltaSeconds);
+    const npcVehicles = getNpcVehicles?.() ?? [];
+    fleet.update(npcVehicles);
+    trafficLights.update(getTrafficLights?.() ?? []);
+    hud.setNpcCount(npcVehicles.length);
     applyCarStateToMesh(carMesh, carState);
     cameraRig.update(deltaSeconds, carState);
     const activeCamera = cameraRig.activeCamera;
