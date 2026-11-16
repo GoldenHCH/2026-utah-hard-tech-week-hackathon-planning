@@ -12,6 +12,7 @@
     "build-world": "tsx scripts/build-world.ts",
     "ride-check": "tsx scripts/ride-check.ts",
     "traffic-check": "tsx scripts/traffic-check.ts",
+    "integration-check": "tsx scripts/integration-check.ts",
     "record-driving": "tsx scripts/record-driving.ts",
     "train-driver": "bash scripts/train-driver.sh",
     "eval-policy": "tsx scripts/eval-policy.ts",
