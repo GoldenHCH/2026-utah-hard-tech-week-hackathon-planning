@@ -45,6 +45,12 @@ export interface SignalHeadState {
 
 export type StopReason = 'red' | 'yellow' | 'stop-sign' | 'yield';
 
+/**
+ * Distances along the route of edge ids, measured from the querying vehicle's rear axle.
+ * stopLineDistance runs to the stop line, which is where the front bumper must stop (subtract ~3.5 m for the rear axle).
+ * At a cleared stop sign, on a permissive turn, or on a priority road with a conflicting vehicle in or approaching the box, stopReason is 'yield' with the stop line distance.
+ * leadVehicle.distance is rear axle to the lead's rear-axle equivalent (subtract 4.5 m for the bumper gap); vehicles crossing the route inside a box are reported too, with speed projected onto the route.
+ */
 export interface LookAheadQuery {
   edgeIds: readonly number[];
   edgeId: number;
@@ -66,6 +72,7 @@ export interface LookAheadResult {
 
 export interface TrafficMetrics {
   stuckRespawnCount: number;
+  deadEndRespawnCount: number;
   redLightEntryCount: number;
-  sameLaneOverlapCount: number;
+  emergencyBrakeCount: number;
 }

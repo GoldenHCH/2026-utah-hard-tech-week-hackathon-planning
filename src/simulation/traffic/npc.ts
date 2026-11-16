@@ -1,18 +1,45 @@
-import { poseOnLane, turnKind } from './lanes';
-import type { RoadNetwork, TurnKind } from './lanes';
+import { findMovement } from './junctions';
+import type { JunctionGeometry } from './junctions';
+import { poseOnLane } from './lanes';
+import type { RoadNetwork } from './lanes';
 import type { SignalSystem } from './signals';
 import type { Rng } from './rng';
 import { randomInt, shuffle } from './rng';
-import type { NpcVehicleState } from './types';
 
-export interface NpcVehicle extends NpcVehicleState {
+export interface RouteStep {
+  edge: number;
+  lane: number;
+  move: number;
+}
+
+export interface Occupancy {
+  node: number;
+  move: number;
+  exitEdge: number;
+}
+
+export interface NpcVehicle {
+  id: number;
+  x: number;
+  y: number;
+  heading: number;
+  speed: number;
+  bodyType: number;
+  colorIndex: number;
+  edgeId: number;
+  laneIndex: number;
+  distanceAlongEdge: number;
   distance: number;
   edgeIndex: number;
-  nextEdgeIndex: number;
+  inMove: number;
+  route: RouteStep[];
   stopDwell: number;
-  stopSatisfied: boolean;
+  stopSatisfiedNode: number;
   stuckTime: number;
   waitTime: number;
+  claimNode: number;
+  claimMove: number;
+  occupancies: Occupancy[];
 }
 
 export interface SpawnSlot {
@@ -27,6 +54,7 @@ export const idmDesiredGapMetres = 2;
 export const idmTimeHeadwaySeconds = 1.5;
 export const idmMaxAcceleration = 1.5;
 export const idmComfortableBrake = 2;
+export const idmMaxBrake = 8;
 export const stoppedSpeedMps = 0.2;
 export const stopDwellSeconds = 1;
 export const stuckTimeoutSeconds = 120;
@@ -36,7 +64,8 @@ export const colorCount = 12;
 
 const spawnSignalClearanceMetres = 60;
 const spawnStrideMetres = 15;
-const alignmentRadians = (40 * Math.PI) / 180;
+const routeLookMetres = 110;
+const routeMaxSteps = 12;
 
 export function idmAcceleration(speed: number, desiredSpeed: number, netGap: number, leaderSpeed: number): number {
   const safeGap = Math.max(0.3, netGap);
@@ -47,39 +76,7 @@ export function idmAcceleration(speed: number, desiredSpeed: number, netGap: num
   const freeRoad = 1 - (speed / Math.max(desiredSpeed, 0.5)) ** 4;
   const acceleration = idmMaxAcceleration * (freeRoad - (desiredGap / safeGap) ** 2);
 
-  return Math.max(-8, Math.min(idmMaxAcceleration, acceleration));
-}
-
-export function movementsConflict(ourHeading: number, ourTurn: TurnKind, theirHeading: number, theirTurn: TurnKind): boolean {
-  const difference = Math.abs(wrapDifference(ourHeading, theirHeading));
-
-  if (difference < alignmentRadians) {
-    return false;
-  }
-
-  const opposing = difference > Math.PI - alignmentRadians;
-
-  if (!opposing) {
-    return true;
-  }
-
-  if (ourTurn === 'straight' && theirTurn === 'straight') {
-    return false;
-  }
-
-  if (ourTurn === 'left' && theirTurn === 'left') {
-    return false;
-  }
-
-  if (ourTurn === 'right' && (theirTurn === 'straight' || theirTurn === 'right')) {
-    return false;
-  }
-
-  if (ourTurn === 'straight' && theirTurn === 'right') {
-    return false;
-  }
-
-  return true;
+  return Math.max(-idmMaxBrake, Math.min(idmMaxAcceleration, acceleration));
 }
 
 export function collectSpawnSlots(network: RoadNetwork, signals: SignalSystem): SpawnSlot[] {
@@ -90,14 +87,11 @@ export function collectSpawnSlots(network: RoadNetwork, signals: SignalSystem): 
       continue;
     }
 
-    const control = signals.controls[edge.index];
+    const startZone = signals.junctions.startZone[edge.index] ?? 0;
+    const endZone = signals.junctions.endZone[edge.index] ?? 0;
 
     for (let distance = 8; distance <= edge.length - 8; distance += spawnStrideMetres) {
-      if (control && control.startBoxRadius > 0 && distance <= control.startBoxRadius + 8) {
-        continue;
-      }
-
-      if (control && control.endBoxRadius > 0 && edge.length - distance <= control.endBoxRadius + 8) {
+      if (distance <= startZone + 8 || edge.length - distance <= endZone + 8) {
         continue;
       }
 
@@ -116,11 +110,10 @@ export function collectSpawnSlots(network: RoadNetwork, signals: SignalSystem): 
   return slots;
 }
 
-export function createNpc(network: RoadNetwork, slot: SpawnSlot, id: number, rng: Rng): NpcVehicle {
+export function createNpc(network: RoadNetwork, junctions: JunctionGeometry, slot: SpawnSlot, id: number, rng: Rng): NpcVehicle {
   const edge = network.edges[slot.edgeIndex];
   const pose = edge ? poseOnLane(edge, slot.distance, slot.laneIndex) : { x: 0, y: 0, heading: 0 };
-
-  return {
+  const npc: NpcVehicle = {
     id,
     x: pose.x,
     y: pose.y,
@@ -130,81 +123,128 @@ export function createNpc(network: RoadNetwork, slot: SpawnSlot, id: number, rng
     colorIndex: randomInt(rng, colorCount),
     edgeId: edge?.id ?? 0,
     laneIndex: slot.laneIndex,
-    distance: slot.distance,
     distanceAlongEdge: slot.distance,
+    distance: slot.distance,
     edgeIndex: slot.edgeIndex,
-    nextEdgeIndex: chooseNextEdge(network, slot.edgeIndex, rng),
+    inMove: -1,
+    route: [],
     stopDwell: 0,
-    stopSatisfied: false,
+    stopSatisfiedNode: -1,
     stuckTime: 0,
     waitTime: 0,
+    claimNode: -1,
+    claimMove: -1,
+    occupancies: [],
   };
+  extendRoute(network, junctions, npc, rng);
+
+  return npc;
 }
 
-export function spawnFleet(network: RoadNetwork, slots: readonly SpawnSlot[], count: number, rng: Rng): NpcVehicle[] {
+export function spawnFleet(
+  network: RoadNetwork,
+  junctions: JunctionGeometry,
+  slots: readonly SpawnSlot[],
+  count: number,
+  rng: Rng,
+  isClear: (slot: SpawnSlot) => boolean,
+): NpcVehicle[] {
   const deck = slots.slice();
   shuffle(deck, rng);
   const fleet: NpcVehicle[] = [];
-  const limit = Math.min(count, deck.length);
 
-  for (let id = 0; id < limit; id += 1) {
-    const slot = deck[id];
-
-    if (!slot) {
+  for (const slot of deck) {
+    if (fleet.length >= count) {
       break;
     }
 
-    fleet.push(createNpc(network, slot, id, rng));
+    if (!isClear(slot)) {
+      continue;
+    }
+
+    fleet.push(createNpc(network, junctions, slot, fleet.length, rng));
   }
 
   return fleet;
 }
 
-export function chooseNextEdge(network: RoadNetwork, edgeIndex: number, rng: Rng): number {
+export function extendRoute(network: RoadNetwork, junctions: JunctionGeometry, npc: NpcVehicle, rng: Rng): void {
+  let lastEdge = npc.edgeIndex;
+  let lastLane = npc.laneIndex;
+  let lastStart = -npc.distance;
+  let lastLength = network.edges[npc.edgeIndex]?.length ?? 0;
+
+  for (const step of npc.route) {
+    lastStart += lastLength;
+    lastEdge = step.edge;
+    lastLane = step.lane;
+    lastLength = network.edges[step.edge]?.length ?? 0;
+  }
+
+  while (npc.route.length < routeMaxSteps && (npc.route.length < 2 || lastStart + lastLength < routeLookMetres)) {
+    const step = chooseNextStep(network, junctions, lastEdge, lastLane, rng);
+
+    if (!step) {
+      return;
+    }
+
+    npc.route.push(step);
+    lastStart += lastLength;
+    lastEdge = step.edge;
+    lastLane = step.lane;
+    lastLength = network.edges[step.edge]?.length ?? 0;
+  }
+}
+
+export function chooseNextStep(
+  network: RoadNetwork,
+  junctions: JunctionGeometry,
+  edgeIndex: number,
+  laneIndex: number,
+  rng: Rng,
+): RouteStep | null {
   const edge = network.edges[edgeIndex];
 
   if (!edge || edge.outgoing.length === 0) {
-    return -1;
+    return null;
   }
 
-  const preferred: number[] = [];
+  const forward: number[] = [];
+  const reversing: number[] = [];
 
   for (const candidateIndex of edge.outgoing) {
     if (candidateIndex === edgeIndex) {
       continue;
     }
 
-    const candidate = network.edges[candidateIndex];
+    const move = junctions.movements[findMovement(junctions, edgeIndex, laneIndex, candidateIndex)];
 
-    if (!candidate) {
+    if (!move) {
       continue;
     }
 
-    const reversing = candidateIndex === edge.oppositeIndex || turnKind(edge.endHeading, candidate.startHeading) === 'u-turn';
-
-    if (!reversing) {
-      preferred.push(candidateIndex);
+    if (move.reversing) {
+      reversing.push(move.id);
+    } else {
+      forward.push(move.id);
     }
   }
 
-  const choices = preferred.length > 0 ? preferred : edge.outgoing.filter((candidateIndex) => candidateIndex !== edgeIndex);
+  const pool = forward.length > 0 ? forward : reversing;
+  const allowed = pool.filter((id) => junctions.movements[id]?.allowed === true);
+  const choices = allowed.length > 0 ? allowed : pool;
 
   if (choices.length === 0) {
-    return edge.outgoing[0] ?? -1;
+    return null;
   }
 
-  return choices[randomInt(rng, choices.length)] ?? -1;
-}
+  const move = junctions.movements[choices[randomInt(rng, choices.length)] ?? -1];
 
-export function turnBetween(network: RoadNetwork, fromIndex: number, toIndex: number): TurnKind {
-  const fromEdge = network.edges[fromIndex];
-  const toEdge = network.edges[toIndex];
-
-  if (!fromEdge || !toEdge) {
-    return 'straight';
+  if (!move) {
+    return null;
   }
 
-  return turnKind(fromEdge.endHeading, toEdge.startHeading);
+  return { edge: move.toEdge, lane: move.toLane, move: move.id };
 }
 
 function nearSignal(signals: SignalSystem, x: number, y: number): boolean {
@@ -215,18 +255,4 @@ function nearSignal(signals: SignalSystem, x: number, y: number): boolean {
   }
 
   return false;
-}
-
-function wrapDifference(first: number, second: number): number {
-  let difference = first - second;
-
-  while (difference > Math.PI) {
-    difference -= Math.PI * 2;
-  }
-
-  while (difference < -Math.PI) {
-    difference += Math.PI * 2;
-  }
-
-  return difference;
 }

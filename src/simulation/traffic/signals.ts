@@ -1,5 +1,7 @@
 import { clamp, poseWithOffset, sampleCenterline, wrapAngle } from './lanes';
 import type { EdgeGeometry, NodeGeometry, RoadNetwork } from './lanes';
+import { buildJunctionGeometry, holdRearDistance, touchingEdgeIndices, undirectedRoadCount } from './junctions';
+import type { JunctionGeometry } from './junctions';
 import type { SignalHeadState, SignalPhase } from './types';
 
 export type ApproachKind = 'signals' | 'stop' | 'yield' | 'none';
@@ -31,8 +33,8 @@ export interface IntersectionRuntime {
   boxRadius: number;
   approachEdges: number[];
   clockIndex: number;
-  npcOccupants: number[];
-  externalOccupants: number[];
+  reserve: boolean;
+  junction: boolean;
 }
 
 export interface MutableSignalHead extends SignalHeadState {
@@ -47,6 +49,7 @@ export interface SignalSystem {
   intersections: IntersectionRuntime[];
   heads: MutableSignalHead[];
   signalNodes: { x: number; y: number }[];
+  junctions: JunctionGeometry;
 }
 
 interface IntersectionHint {
@@ -56,59 +59,12 @@ interface IntersectionHint {
 }
 
 const majorHighways = new Set(['primary', 'secondary', 'tertiary']);
+const highwayRank: Record<string, number> = { primary: 4, secondary: 3, tertiary: 2, unclassified: 1, residential: 0 };
 const defaultCycleSeconds = 75;
 const defaultYellowSeconds = 3;
 const allRedSeconds = 1;
 const phaseHalfRadians = Math.PI / 4;
-const frontBumperMetres = 3.5;
-
-export function stopLineDistanceMetres(approachLength: number, crossingWidth: number): number {
-  const setback = crossingWidth / 2 + 1.5;
-  const preferred = approachLength - setback;
-  const minimum = Math.min(0.8, Math.max(0.4, approachLength * 0.25));
-  const maximum = Math.max(minimum, approachLength - 0.6);
-
-  return Math.min(maximum, Math.max(minimum, preferred));
-}
-
-export function rearAxleHoldMetres(stopLine: number): number {
-  const roomAhead = Math.max(0.25, stopLine - 0.25);
-  const frontReach = Math.min(frontBumperMetres, roomAhead);
-
-  return Math.max(0.2, stopLine - frontReach);
-}
-
-export function crossingWidthForApproach(
-  edge: { index: number; oppositeIndex: number; width: number },
-  touching: readonly { index: number; oppositeIndex: number; width: number }[],
-): number {
-  let widestOtherRoad = 0;
-  let widestAnyOther = 0;
-
-  for (const other of touching) {
-    if (other.index === edge.index) {
-      continue;
-    }
-
-    if (other.width > widestAnyOther) {
-      widestAnyOther = other.width;
-    }
-
-    if (other.index !== edge.oppositeIndex && other.width > widestOtherRoad) {
-      widestOtherRoad = other.width;
-    }
-  }
-
-  if (widestOtherRoad > 0) {
-    return widestOtherRoad;
-  }
-
-  if (widestAnyOther > 0) {
-    return widestAnyOther;
-  }
-
-  return edge.width;
-}
+const clusterEdgeMetres = 45;
 
 export function phaseAt(clock: SignalClock, group: 0 | 1, timeSeconds: number): SignalPhase {
   if (clock.singlePhase) {
@@ -149,6 +105,8 @@ export function buildSignalSystem(
   intersections: readonly IntersectionHint[] | undefined,
   cycleSeconds: number,
   yellowSeconds: number,
+  names?: readonly string[],
+  prebuilt?: JunctionGeometry,
 ): SignalSystem {
   const hints = new Map<number, IntersectionHint['control']>();
 
@@ -158,37 +116,73 @@ export function buildSignalSystem(
     }
   }
 
+  const junctions = prebuilt ?? buildJunctionGeometry(network);
   const cycle = Number.isFinite(cycleSeconds) && cycleSeconds > 0 ? cycleSeconds : defaultCycleSeconds;
   const yellow = Number.isFinite(yellowSeconds) && yellowSeconds >= 0 ? yellowSeconds : defaultYellowSeconds;
-  const nodeModes = network.nodes.map((node) => resolveNodeMode(network, node, hints));
-  const clocks: SignalClock[] = [];
-  const clockIndexByNode = new Array<number>(network.nodes.length).fill(-1);
+  const kinds = new Array<ApproachKind>(network.edges.length).fill('none');
+  const signalised = new Array<boolean>(network.nodes.length).fill(false);
 
   for (const node of network.nodes) {
-    if (nodeModes[node.index] !== 'signals') {
+    const nodeKinds = resolveApproachKinds(network, node, hints.get(node.id), names);
+
+    for (const [edgeIndex, kind] of nodeKinds) {
+      kinds[edgeIndex] = kind;
+
+      if (kind === 'signals') {
+        signalised[node.index] = true;
+      }
+    }
+  }
+
+  const clocks: SignalClock[] = [];
+  const clockIndexByNode = new Array<number>(network.nodes.length).fill(-1);
+  const groupByEdge = new Array<0 | 1>(network.edges.length).fill(0);
+
+  const clusters = signalClusters(network, signalised);
+  const clusterOf = new Array<number>(network.nodes.length).fill(-1);
+  clusters.forEach((cluster, order) => {
+    for (const nodeIndex of cluster) {
+      clusterOf[nodeIndex] = order;
+    }
+  });
+
+  for (const edge of network.edges) {
+    const cluster = clusterOf[edge.toIndex] ?? -1;
+
+    if (cluster >= 0 && clusterOf[edge.fromIndex] === cluster && edge.length < clusterEdgeMetres && kinds[edge.index] === 'signals') {
+      kinds[edge.index] = 'none';
+    }
+  }
+
+  for (const cluster of clusters) {
+    const root = network.nodes[cluster[0] ?? -1];
+
+    if (!root) {
       continue;
     }
 
-    const approaches = node.incoming
-      .map((edgeIndex) => network.edges[edgeIndex])
-      .filter((edge): edge is EdgeGeometry => edge !== undefined);
+    const approaches = cluster.flatMap((nodeIndex) => incomingEdges(network, nodeIndex)).filter((edge) => kinds[edge.index] === 'signals');
     const groups = phaseGroups(approaches);
-    const clock = clockForNode(node, groups, cycle, yellow);
-    clockIndexByNode[node.index] = clocks.length;
-    clocks.push(clock);
+    approaches.forEach((approach, order) => {
+      groupByEdge[approach.index] = groups[order] ?? 0;
+    });
+
+    for (const nodeIndex of cluster) {
+      clockIndexByNode[nodeIndex] = clocks.length;
+    }
+
+    clocks.push(clockForNode(root, cycle, yellow));
   }
 
-  const boxRadius = network.nodes.map((node) => (nodeModes[node.index] === 'none' ? 0 : boxRadiusFor(network, node)));
   const controls: ApproachControl[] = network.edges.map((edge) => {
-    const destinationMode = nodeModes[edge.toIndex] ?? 'none';
-    const hinted = hints.get(network.nodes[edge.toIndex]?.id ?? -1);
-    const kind = approachKind(network, edge, destinationMode, hinted);
-    const endRadius = boxRadius[edge.toIndex] ?? 0;
-    const startRadius = boxRadius[edge.fromIndex] ?? 0;
+    const kind = kinds[edge.index] ?? 'none';
+    const endRadius = junctions.endZone[edge.index] ?? 0;
+    const startRadius = junctions.startZone[edge.index] ?? 0;
+    const reserved = junctions.reserve[edge.toIndex] === true;
 
-    if (kind === 'none') {
+    if (!reserved) {
       return {
-        kind,
+        kind: 'none',
         stopDistance: Number.POSITIVE_INFINITY,
         rearStopLimit: Number.POSITIVE_INFINITY,
         phaseGroup: 0,
@@ -197,15 +191,13 @@ export function buildSignalSystem(
       };
     }
 
-    const stopDistance = stopLineDistanceMetres(edge.length, crossingWidthOf(network, edge));
-    const groups = phaseGroups(incomingEdges(network, edge.toIndex));
-    const approachOrder = network.nodes[edge.toIndex]?.incoming.indexOf(edge.index) ?? 0;
+    const stopDistance = Math.max(0.3, edge.length - endRadius);
 
     return {
       kind,
       stopDistance,
-      rearStopLimit: rearAxleHoldMetres(stopDistance),
-      phaseGroup: kind === 'signals' ? (groups[approachOrder] ?? 0) : 0,
+      rearStopLimit: holdRearDistance(stopDistance),
+      phaseGroup: kind === 'signals' ? (groupByEdge[edge.index] ?? 0) : 0,
       endBoxRadius: endRadius,
       startBoxRadius: startRadius,
     };
@@ -213,18 +205,16 @@ export function buildSignalSystem(
   const intersectionsRuntime: IntersectionRuntime[] = network.nodes.map((node) => ({
     nodeId: node.id,
     nodeIndex: node.index,
-    boxRadius: boxRadius[node.index] ?? 0,
+    boxRadius: junctions.reserve[node.index] ? (junctions.boxRadius[node.index] ?? 0) : 0,
     approachEdges: node.incoming.slice(),
     clockIndex: clockIndexByNode[node.index] ?? -1,
-    npcOccupants: [],
-    externalOccupants: [],
+    reserve: junctions.reserve[node.index] === true,
+    junction: junctions.junction[node.index] === true,
   }));
   const heads = buildHeads(network, controls, clockIndexByNode);
-  const signalNodes = network.nodes
-    .filter((node) => nodeModes[node.index] === 'signals')
-    .map((node) => ({ x: node.x, y: node.y }));
+  const signalNodes = network.nodes.filter((node) => signalised[node.index]).map((node) => ({ x: node.x, y: node.y }));
 
-  return { controls, clocks, intersections: intersectionsRuntime, heads, signalNodes };
+  return { controls, clocks, intersections: intersectionsRuntime, heads, signalNodes, junctions };
 }
 
 export function readIntersectionHints(data: object): readonly IntersectionHint[] | undefined {
@@ -237,111 +227,115 @@ export function readIntersectionHints(data: object): readonly IntersectionHint[]
   return record.intersections;
 }
 
-function resolveNodeMode(
+function resolveApproachKinds(
   network: RoadNetwork,
   node: NodeGeometry,
-  hints: Map<number, IntersectionHint['control']>,
-): ApproachKind {
-  const hinted = hints.get(node.id);
-
-  if (hinted) {
-    if (node.incoming.length === 0) {
-      return 'none';
+  hint: IntersectionHint['control'] | undefined,
+  names: readonly string[] | undefined,
+): Map<number, ApproachKind> {
+  const result = new Map<number, ApproachKind>();
+  const approaches = incomingEdges(network, node.index);
+  const touching = touchingEdgeIndices(node)
+    .map((edgeIndex) => network.edges[edgeIndex])
+    .filter((edge): edge is EdgeGeometry => edge !== undefined);
+  const setAll = (kind: ApproachKind): Map<number, ApproachKind> => {
+    for (const approach of approaches) {
+      result.set(approach.index, kind);
     }
 
-    return hinted;
+    return result;
+  };
+
+  if (approaches.length === 0 || undirectedRoadCount(network, node) < 3 || !hasTwoRoads(touching, names)) {
+    return setAll('none');
   }
 
-  if (node.incoming.length < 3) {
-    return 'none';
+  if (hint === 'signals' || hint === 'none') {
+    return setAll(hint);
   }
 
-  const touching = touchingEdges(network, node);
-  const allMajor = touching.length > 0 && touching.every((edge) => majorHighways.has(edge.highway));
+  if (hint === 'stop' || hint === 'yield') {
+    const ranks = touching.map((edge) => highwayRank[edge.highway] ?? 0);
+    const top = Math.max(...ranks);
+    const allEqual = ranks.every((rank) => rank === top);
 
-  if (allMajor) {
-    return 'signals';
+    for (const approach of approaches) {
+      const rank = highwayRank[approach.highway] ?? 0;
+      result.set(approach.index, allEqual || rank < top ? hint : 'none');
+    }
+
+    return result;
   }
 
-  return 'stop';
+  if (touching.every((edge) => majorHighways.has(edge.highway))) {
+    return setAll('signals');
+  }
+
+  const anyMajor = touching.some((edge) => majorHighways.has(edge.highway));
+
+  for (const approach of approaches) {
+    result.set(approach.index, anyMajor && majorHighways.has(approach.highway) ? 'none' : 'stop');
+  }
+
+  return result;
 }
 
-function approachKind(
-  network: RoadNetwork,
-  edge: EdgeGeometry,
-  destinationMode: ApproachKind,
-  hinted: ApproachKind | undefined,
-): ApproachKind {
-  if (hinted === 'signals' || hinted === 'stop' || hinted === 'yield' || hinted === 'none') {
-    return hinted;
+function hasTwoRoads(touching: readonly EdgeGeometry[], names: readonly string[] | undefined): boolean {
+  if (!names) {
+    return true;
   }
 
-  if (destinationMode === 'none' || destinationMode === 'signals' || destinationMode === 'yield') {
-    return destinationMode;
+  const distinct = new Set<string>();
+
+  for (const edge of touching) {
+    const name = names[edge.index] ?? '';
+    distinct.add(name === '' ? `#${edge.oppositeIndex < 0 ? edge.index : Math.min(edge.index, edge.oppositeIndex)}` : name);
   }
 
-  const node = network.nodes[edge.toIndex];
-
-  if (!node) {
-    return 'none';
-  }
-
-  const touching = touchingEdges(network, node);
-  const anyMajor = touching.some((other) => majorHighways.has(other.highway));
-
-  if (!anyMajor) {
-    return 'stop';
-  }
-
-  if (!majorHighways.has(edge.highway)) {
-    return 'stop';
-  }
-
-  return 'none';
+  return distinct.size >= 2;
 }
 
-function boxRadiusFor(network: RoadNetwork, node: NodeGeometry): number {
-  let radius = 0;
+function signalClusters(network: RoadNetwork, signalised: readonly boolean[]): number[][] {
+  const parent = network.nodes.map((node) => node.index);
+  const find = (index: number): number => {
+    let current = index;
 
-  for (const edgeIndex of node.incoming) {
-    const edge = network.edges[edgeIndex];
+    while (parent[current] !== current) {
+      current = parent[current] ?? current;
+    }
 
-    if (!edge) {
+    return current;
+  };
+
+  for (const edge of network.edges) {
+    if (edge.length < clusterEdgeMetres && signalised[edge.fromIndex] && signalised[edge.toIndex]) {
+      const first = find(edge.fromIndex);
+      const second = find(edge.toIndex);
+
+      if (first !== second) {
+        parent[Math.max(first, second)] = Math.min(first, second);
+      }
+    }
+  }
+
+  const clusters = new Map<number, number[]>();
+
+  for (const node of network.nodes) {
+    if (!signalised[node.index]) {
       continue;
     }
 
-    radius = Math.max(radius, crossingWidthOf(network, edge) / 2 + 1.5);
-  }
+    const root = find(node.index);
+    const list = clusters.get(root);
 
-  return radius;
-}
-
-function crossingWidthOf(network: RoadNetwork, edge: EdgeGeometry): number {
-  return crossingWidthForApproach(edge, touchingEdges(network, network.nodes[edge.toIndex]));
-}
-
-function touchingEdges(network: RoadNetwork, node: NodeGeometry | undefined): EdgeGeometry[] {
-  if (!node) {
-    return [];
-  }
-
-  const edges: EdgeGeometry[] = [];
-  const seen = new Set<number>();
-
-  for (const edgeIndex of [...node.incoming, ...node.outgoing]) {
-    if (seen.has(edgeIndex)) {
-      continue;
-    }
-
-    seen.add(edgeIndex);
-    const edge = network.edges[edgeIndex];
-
-    if (edge) {
-      edges.push(edge);
+    if (list) {
+      list.push(node.index);
+    } else {
+      clusters.set(root, [node.index]);
     }
   }
 
-  return edges;
+  return [...clusters.values()];
 }
 
 function incomingEdges(network: RoadNetwork, nodeIndex: number): EdgeGeometry[] {
@@ -394,22 +388,21 @@ function axialGap(left: number, right: number): number {
   return Math.min(delta, Math.PI - delta);
 }
 
-function clockForNode(node: NodeGeometry, groups: readonly (0 | 1)[], cycle: number, yellow: number): SignalClock {
-  const hasSecondPhase = groups.some((group) => group === 1);
-  const overhead = hasSecondPhase ? 2 * (yellow + allRedSeconds) : 0;
-  const usable = Math.max(hasSecondPhase ? 4 : cycle, cycle - overhead);
-  const green = hasSecondPhase ? usable / 2 : cycle;
+function clockForNode(node: NodeGeometry, cycle: number, yellow: number): SignalClock {
+  const overhead = 2 * (yellow + allRedSeconds);
+  const green = Math.max(2, (cycle - overhead) / 2);
+  const total = green * 2 + overhead;
 
   return {
     nodeId: node.id,
     nodeIndex: node.index,
-    cycle: hasSecondPhase ? green * 2 + overhead : cycle,
-    offset: (hashNode(node.id) % 100000) / 100000 * (hasSecondPhase ? green * 2 + overhead : cycle),
-    green0: hasSecondPhase ? green : cycle,
-    green1: hasSecondPhase ? green : 0,
-    yellow: hasSecondPhase ? yellow : 0,
-    allRed: hasSecondPhase ? allRedSeconds : 0,
-    singlePhase: !hasSecondPhase,
+    cycle: total,
+    offset: ((hashNode(node.id) % 100000) / 100000) * total,
+    green0: green,
+    green1: green,
+    yellow,
+    allRed: allRedSeconds,
+    singlePhase: false,
   };
 }
 
