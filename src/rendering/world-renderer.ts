@@ -187,10 +187,10 @@ export function startWorldRenderer({
     const trafficStartedAt = performance.now();
 
     if (getNpcVehicles) {
-      const npcVehicles = getNpcVehicles();
-      fleet.update(npcVehicles);
-      hud.setNpcCount(npcVehicles.length);
+      fleet.update(getNpcVehicles());
     }
+
+    hud.setNpcCount(fleet.getDrawnCount());
 
     if (getTrafficLights) {
       trafficLights.update(getTrafficLights());

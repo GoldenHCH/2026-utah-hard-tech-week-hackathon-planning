@@ -20,6 +20,7 @@ export interface VehicleFleetRenderer {
   readonly group: Group;
   readonly ready: Promise<void>;
   update(states: readonly NpcVehicleRenderState[]): void;
+  getDrawnCount(): number;
 }
 
 export function createVehicleFleetRenderer(): VehicleFleetRenderer {
@@ -74,6 +75,17 @@ export function createVehicleFleetRenderer(): VehicleFleetRenderer {
       if (loaded) {
         writeFleet(states);
       }
+    },
+    getDrawnCount() {
+      let drawn = 0;
+
+      for (const mesh of meshes) {
+        if (mesh && mesh.visible) {
+          drawn += mesh.count;
+        }
+      }
+
+      return drawn;
     },
   };
 
