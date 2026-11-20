@@ -42,6 +42,14 @@ const LAMP_PLACEMENTS = [
   new Matrix4().makeTranslation(LAMP_FORWARD_X, GREEN_Y, SIGNAL_HEAD_Z),
 ];
 const UP_AXIS = new Vector3(0, 1, 0);
+const HIDDEN_MATRIX = new Matrix4().makeScale(0, 0, 0);
+const LAMP_WIDTH_SEGMENTS = 8;
+const LAMP_HEIGHT_SEGMENTS = 6;
+const SOCKET_WIDTH_SEGMENTS = 8;
+const SOCKET_HEIGHT_SEGMENTS = 6;
+const PHASE_OFF = 3;
+const PHASE_UNSET = 255;
+const phaseCodes: Record<TrafficLightPhase, number> = { red: 0, yellow: 1, green: 2, off: PHASE_OFF };
 
 export interface TrafficLightCounts {
   readonly signals: number;
@@ -90,11 +98,14 @@ export function createTrafficLightRenderer(counts: TrafficLightCounts): TrafficL
   const signalSlot = createSlot(group, buildSignalGeometry(), structureMaterial, 'traffic-signal', counts.signals);
   const stopSlot = createSlot(group, buildStopSignGeometry(), structureMaterial, 'stop-sign', counts.stops);
   const lampMaterial = new MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
-  const lampSlot = createSlot(group, new SphereGeometry(0.115, 16, 12), lampMaterial, 'traffic-lamp', counts.signals);
+  const lampSlot = createSlot(group, new SphereGeometry(0.115, LAMP_WIDTH_SEGMENTS, LAMP_HEIGHT_SEGMENTS), lampMaterial, 'traffic-lamp', counts.signals);
   lampSlot.mesh.setColorAt(0, LAMP_RED);
   let grown = 0;
-  let checkedLights: readonly TrafficLightRenderState[] | null = null;
-  let checkedLength = -1;
+  let laidOutLights: readonly TrafficLightRenderState[] | null = null;
+  let laidOutLength = -1;
+  let signalIndices = new Int32Array(0);
+  let shownPhases = new Uint8Array(0);
+  let litLamps = 0;
 
   const position = new Vector3();
   const quaternion = new Quaternion();
@@ -113,56 +124,99 @@ export function createTrafficLightRenderer(counts: TrafficLightCounts): TrafficL
     grown += 1;
   };
 
+  const layOut = (lights: readonly TrafficLightRenderState[]): void => {
+    const needed = countTrafficLights(lights);
+    ensureCapacity(signalSlot, needed.signals);
+    ensureCapacity(stopSlot, needed.stops);
+    ensureCapacity(lampSlot, needed.signals);
+    signalIndices = new Int32Array(needed.signals);
+    shownPhases = new Uint8Array(needed.signals).fill(PHASE_UNSET);
+    let signalCount = 0;
+    let stopCount = 0;
+
+    lights.forEach((light, lightIndex) => {
+      writePose(poseMatrix, position, quaternion, scale, light.x, light.y, light.heading);
+
+      if (light.kind === 'stop') {
+        stopSlot.mesh.setMatrixAt(stopCount, poseMatrix);
+        stopCount += 1;
+
+        return;
+      }
+
+      signalSlot.mesh.setMatrixAt(signalCount, poseMatrix);
+      lampSlot.mesh.setMatrixAt(signalCount, HIDDEN_MATRIX);
+      signalIndices[signalCount] = lightIndex;
+      signalCount += 1;
+    });
+
+    publish(signalSlot.mesh, signalCount);
+    publish(stopSlot.mesh, stopCount);
+    publish(lampSlot.mesh, signalCount);
+    litLamps = 0;
+    laidOutLights = lights;
+    laidOutLength = lights.length;
+  };
+
+  const refreshLamps = (lights: readonly TrafficLightRenderState[]): void => {
+    const lampMesh = lampSlot.mesh;
+    let changed = false;
+
+    for (let signal = 0; signal < signalIndices.length; signal += 1) {
+      const light = lights[signalIndices[signal] ?? -1];
+
+      if (!light) {
+        continue;
+      }
+
+      const phaseCode = phaseCodes[light.phase];
+
+      if (shownPhases[signal] === phaseCode) {
+        continue;
+      }
+
+      const wasLit = (shownPhases[signal] ?? PHASE_UNSET) < PHASE_OFF;
+      shownPhases[signal] = phaseCode;
+      changed = true;
+      const placement = lampPlacement(light.phase);
+      const color = lampColor(light.phase);
+
+      if (!placement || !color) {
+        lampMesh.setMatrixAt(signal, HIDDEN_MATRIX);
+        litLamps -= wasLit ? 1 : 0;
+        continue;
+      }
+
+      signalSlot.mesh.getMatrixAt(signal, poseMatrix);
+      lampMatrix.multiplyMatrices(poseMatrix, placement);
+      lampMesh.setMatrixAt(signal, lampMatrix);
+      lampMesh.setColorAt(signal, color);
+      litLamps += wasLit ? 0 : 1;
+    }
+
+    if (changed) {
+      lampMesh.instanceMatrix.needsUpdate = true;
+
+      if (lampMesh.instanceColor) {
+        lampMesh.instanceColor.needsUpdate = true;
+      }
+    }
+  };
+
   return {
     group,
     update(lights) {
-      if (lights !== checkedLights || lights.length !== checkedLength) {
-        const needed = countTrafficLights(lights);
-        ensureCapacity(signalSlot, needed.signals);
-        ensureCapacity(stopSlot, needed.stops);
-        ensureCapacity(lampSlot, needed.signals);
-        checkedLights = lights;
-        checkedLength = lights.length;
+      if (lights !== laidOutLights || lights.length !== laidOutLength) {
+        layOut(lights);
       }
 
-      const signalMesh = signalSlot.mesh;
-      const stopMesh = stopSlot.mesh;
-      const lampMesh = lampSlot.mesh;
-      let signalCount = 0;
-      let stopCount = 0;
-      let lampCount = 0;
-
-      for (const light of lights) {
-        writePose(poseMatrix, position, quaternion, scale, light.x, light.y, light.heading);
-
-        if (light.kind === 'stop') {
-          stopMesh.setMatrixAt(stopCount, poseMatrix);
-          stopCount += 1;
-          continue;
-        }
-
-        signalMesh.setMatrixAt(signalCount, poseMatrix);
-        signalCount += 1;
-        const placement = lampPlacement(light.phase);
-        const color = lampColor(light.phase);
-
-        if (placement && color) {
-          lampMatrix.multiplyMatrices(poseMatrix, placement);
-          lampMesh.setMatrixAt(lampCount, lampMatrix);
-          lampMesh.setColorAt(lampCount, color);
-          lampCount += 1;
-        }
-      }
-
-      publish(signalMesh, signalCount);
-      publish(stopMesh, stopCount);
-      publish(lampMesh, lampCount);
+      refreshLamps(lights);
     },
     getDrawCounts() {
       return {
         signals: drawnInstances(signalSlot.mesh),
         stops: drawnInstances(stopSlot.mesh),
-        lamps: drawnInstances(lampSlot.mesh),
+        lamps: drawnInstances(lampSlot.mesh) > 0 ? litLamps : 0,
         grown,
       };
     },
@@ -286,7 +340,7 @@ function buildSignalGeometry(): BufferGeometry {
   ];
 
   for (const lampY of [RED_Y, YELLOW_Y, GREEN_Y]) {
-    const socket = new SphereGeometry(0.08, 12, 8);
+    const socket = new SphereGeometry(0.08, SOCKET_WIDTH_SEGMENTS, SOCKET_HEIGHT_SEGMENTS);
     socket.translate(LAMP_FORWARD_X - 0.04, lampY, SIGNAL_HEAD_Z);
     const visor = new BoxGeometry(0.2, 0.045, 0.28);
     visor.translate(LAMP_FORWARD_X + 0.02, lampY + 0.14, SIGNAL_HEAD_Z);

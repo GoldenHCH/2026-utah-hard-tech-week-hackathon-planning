@@ -1,4 +1,5 @@
 import { Color, DoubleSide, Group, InstancedMesh, Matrix4, MeshLambertMaterial, Quaternion, Vector3 } from 'three';
+import type { InstancedBufferAttribute } from 'three';
 import { CAR_LENGTH } from '../car';
 import { sceneXFromWorld, sceneZFromWorld } from '../coordinates';
 import { FLEET_INSTANCE_CAPACITY, VEHICLE_BODIES, VEHICLE_BODY_COUNT, VEHICLE_COLOR_HEXES, vehicleModelUrl } from './catalog';
@@ -7,6 +8,9 @@ import type { NpcVehicleRenderState } from './types';
 
 const HIDDEN_MATRIX = new Matrix4().makeScale(0, 0, 0);
 const UP_AXIS = new Vector3(0, 1, 0);
+const POSE_FIELDS = 5;
+const MATRIX_FLOATS = 16;
+const COLOR_FLOATS = 3;
 
 const vehicleColors = VEHICLE_COLOR_HEXES.map((hex) => new Color(hex));
 
@@ -32,6 +36,8 @@ export function createVehicleFleetRenderer(): VehicleFleetRenderer {
   const paint = new Color();
   let pendingStates: readonly NpcVehicleRenderState[] | null = null;
   let loaded = false;
+  let writtenPoses = new Float64Array(0);
+  let writtenCount = -1;
 
   const ready = Promise.allSettled(
     VEHICLE_BODIES.map((body, bodyIndex) =>
@@ -71,7 +77,49 @@ export function createVehicleFleetRenderer(): VehicleFleetRenderer {
     },
   };
 
+  function posesChanged(states: readonly NpcVehicleRenderState[]): boolean {
+    let changed = states.length !== writtenCount;
+
+    if (writtenPoses.length < states.length * POSE_FIELDS) {
+      writtenPoses = new Float64Array(Math.max(states.length, 64) * POSE_FIELDS * 2);
+      changed = true;
+    }
+
+    for (let index = 0; index < states.length; index += 1) {
+      const state = states[index];
+
+      if (!state) {
+        continue;
+      }
+
+      const offset = index * POSE_FIELDS;
+
+      if (
+        writtenPoses[offset] !== state.x ||
+        writtenPoses[offset + 1] !== state.y ||
+        writtenPoses[offset + 2] !== state.heading ||
+        writtenPoses[offset + 3] !== state.bodyType ||
+        writtenPoses[offset + 4] !== state.colorIndex
+      ) {
+        writtenPoses[offset] = state.x;
+        writtenPoses[offset + 1] = state.y;
+        writtenPoses[offset + 2] = state.heading;
+        writtenPoses[offset + 3] = state.bodyType;
+        writtenPoses[offset + 4] = state.colorIndex;
+        changed = true;
+      }
+    }
+
+    writtenCount = states.length;
+
+    return changed;
+  }
+
   function writeFleet(states: readonly NpcVehicleRenderState[]): void {
+    if (!posesChanged(states)) {
+      return;
+    }
+
     bucketCounts.fill(0);
 
     for (let index = 0; index < states.length; index += 1) {
@@ -108,12 +156,7 @@ export function createVehicleFleetRenderer(): VehicleFleetRenderer {
         continue;
       }
 
-      for (let slot = 0; slot < FLEET_INSTANCE_CAPACITY; slot += 1) {
-        if (slot >= used) {
-          mesh.setMatrixAt(slot, HIDDEN_MATRIX);
-          continue;
-        }
-
+      for (let slot = 0; slot < used; slot += 1) {
         const state = states[bucket[slot] ?? 0];
 
         if (!state) {
@@ -131,13 +174,24 @@ export function createVehicleFleetRenderer(): VehicleFleetRenderer {
 
       mesh.count = used;
       mesh.visible = used > 0;
-      mesh.instanceMatrix.needsUpdate = true;
+
+      if (used === 0) {
+        continue;
+      }
+
+      markUsedRange(mesh.instanceMatrix, used, MATRIX_FLOATS);
 
       if (mesh.instanceColor) {
-        mesh.instanceColor.needsUpdate = true;
+        markUsedRange(mesh.instanceColor, used, COLOR_FLOATS);
       }
     }
   }
+}
+
+function markUsedRange(attribute: InstancedBufferAttribute, used: number, floatsPerInstance: number): void {
+  attribute.clearUpdateRanges();
+  attribute.addUpdateRange(0, used * floatsPerInstance);
+  attribute.needsUpdate = true;
 }
 
 function warnCapacity(): void {
@@ -155,18 +209,7 @@ function createFleetMesh(geometry: InstancedMesh['geometry'], material: MeshLamb
   mesh.frustumCulled = false;
   mesh.count = 0;
   mesh.visible = false;
-  const white = new Color(0xffffff);
-
-  for (let index = 0; index < FLEET_INSTANCE_CAPACITY; index += 1) {
-    mesh.setMatrixAt(index, HIDDEN_MATRIX);
-    mesh.setColorAt(index, white);
-  }
-
-  mesh.instanceMatrix.needsUpdate = true;
-
-  if (mesh.instanceColor) {
-    mesh.instanceColor.needsUpdate = true;
-  }
+  mesh.setColorAt(0, new Color(0xffffff));
 
   return mesh;
 }
