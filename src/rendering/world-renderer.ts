@@ -5,6 +5,7 @@ import { createBuildingMesh } from './buildings';
 import { applyCarStateToMesh, createCarMesh, setCarHaloVisible } from './car';
 import { createGraphOverlay } from './graph-overlay';
 import type { Hud } from './hud';
+import { targetFramesPerSecond } from './device-profile';
 import { createLandmarkLabels, keepLandmarkLabelsInView } from './landmarks';
 import { createRideOverlay } from './ride-overlay';
 import type { RideOverlay } from './ride-overlay';
@@ -25,6 +26,7 @@ const KEY_TO_CAMERA_MODE: Record<string, CameraMode> = {
 };
 
 const MAXIMUM_FRAME_DELTA_SECONDS = 0.1;
+const FRAME_INTERVAL_TOLERANCE_MILLISECONDS = 1;
 const NO_NPC_VEHICLES: readonly NpcVehicleRenderState[] = [];
 const NO_TRAFFIC_LIGHTS: readonly TrafficLightRenderState[] = [];
 
@@ -146,11 +148,37 @@ export function startWorldRenderer({
   new ResizeObserver(resizeToContainer).observe(container);
 
   let previousFrameTime: number | null = null;
+  let frameSlotTime: number | null = null;
   let framesSinceReport = 0;
   let lastReportTime = performance.now();
   let frameStats: RenderFrameStats = { drawCalls: 0, triangles: 0, trafficUpdateMilliseconds: 0, renderMilliseconds: 0 };
+  const frameIntervalMilliseconds = 1000 / targetFramesPerSecond();
+
+  document.addEventListener('visibilitychange', () => {
+    previousFrameTime = null;
+    frameSlotTime = null;
+    framesSinceReport = 0;
+    lastReportTime = performance.now();
+  });
 
   renderer.setAnimationLoop((frameTime: number) => {
+    if (document.hidden) {
+      return;
+    }
+
+    if (frameSlotTime !== null) {
+      const sinceSlot = frameTime - frameSlotTime;
+
+      if (sinceSlot < frameIntervalMilliseconds - FRAME_INTERVAL_TOLERANCE_MILLISECONDS) {
+        return;
+      }
+
+      const elapsedIntervals = Math.max(1, Math.floor((sinceSlot + FRAME_INTERVAL_TOLERANCE_MILLISECONDS) / frameIntervalMilliseconds));
+      frameSlotTime += elapsedIntervals * frameIntervalMilliseconds;
+    } else {
+      frameSlotTime = frameTime;
+    }
+
     const deltaSeconds =
       previousFrameTime === null ? 0 : Math.min((frameTime - previousFrameTime) / 1000, MAXIMUM_FRAME_DELTA_SECONDS);
     previousFrameTime = frameTime;
