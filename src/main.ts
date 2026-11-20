@@ -44,6 +44,7 @@ const trafficSeed = 7;
 const phoneVehicleCount = 80;
 const desktopVehicleCount = 140;
 const desktopCoreCount = 8;
+const maximumVehicleCount = 300;
 const simulationTimingSmoothing = 0.05;
 
 interface IVeyloStats {
@@ -59,13 +60,17 @@ interface IVeyloStats {
 }
 
 function chooseVehicleCount(): number {
-  const requested = Number(new URLSearchParams(window.location.search).get('npcs'));
+  const parameters = new URLSearchParams(window.location.search);
+  const requested = Number(parameters.get('npcs'));
 
-  if (Number.isFinite(requested) && requested >= 0 && new URLSearchParams(window.location.search).has('npcs')) {
-    return Math.floor(requested);
+  if (parameters.has('npcs') && Number.isFinite(requested) && requested >= 0) {
+    return Math.min(Math.floor(requested), maximumVehicleCount);
   }
 
-  return (navigator.hardwareConcurrency ?? 4) >= desktopCoreCount ? desktopVehicleCount : phoneVehicleCount;
+  const touchFirst = window.matchMedia('(pointer: coarse)').matches;
+  const coreCount = navigator.hardwareConcurrency ?? 4;
+
+  return touchFirst || coreCount < desktopCoreCount ? phoneVehicleCount : desktopVehicleCount;
 }
 
 function createTrafficLightStates(heads: readonly SignalHeadState[]): TrafficLightRenderState[] {
