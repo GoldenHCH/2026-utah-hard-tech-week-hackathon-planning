@@ -68,6 +68,7 @@ export interface LookAheadResult {
   stopLineDistance: number | null;
   stopReason: StopReason | null;
   leadVehicle: LookAheadLead | null;
+  boxHoldDistance: number | null;
 }
 
 export interface TrafficMetrics {

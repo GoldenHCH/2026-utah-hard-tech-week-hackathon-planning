@@ -12,6 +12,7 @@ export interface ITrafficSituation {
   stopDistanceMeters: number | null;
   stopReason: TrafficStopReason | null;
   lead: ITrafficLead | null;
+  boxHoldDistanceMeters: number | null;
 }
 
 export type TrafficSensor = (vehicle: IVehicleState, path: IDrivablePath) => ITrafficSituation | null;
@@ -94,6 +95,14 @@ export function createTrafficGovernor(
 
     if (situation.lead) {
       limits.push({ cause: 'lead', accelerationMps2: followAcceleration(vehicle.speed, situation.lead) });
+    }
+
+    if (situation.boxHoldDistanceMeters !== null) {
+      const gap = situation.boxHoldDistanceMeters - parameters.frontReachMeters - parameters.stopMarginMeters;
+
+      if (gap > -parameters.committedPastLineMeters - parameters.stopMarginMeters) {
+        limits.push({ cause: 'lead', accelerationMps2: stopAcceleration(vehicle.speed, gap, vehicleParameters) });
+      }
     }
 
     return limits.reduce<ILimit | null>((lowest, limit) => (!lowest || limit.accelerationMps2 < lowest.accelerationMps2 ? limit : lowest), null);

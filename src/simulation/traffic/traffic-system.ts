@@ -143,6 +143,9 @@ const stationaryFootprint = 2.8;
 const corridorStepMetres = 1;
 const externalMatchMetres = 12;
 const spawnExternalClearance = 15;
+const exitRoomSpeedMps = 2.5;
+const crossingHeadingRadians = Math.PI / 4;
+const junctionSlackMetres = 2;
 
 export class TrafficSystem {
   private readonly _network: RoadNetwork;
@@ -264,7 +267,7 @@ export class TrafficSystem {
   }
 
   public lookAhead(query: LookAheadQuery): LookAheadResult {
-    const result: LookAheadResult = { stopLineDistance: null, stopReason: null, leadVehicle: null };
+    const result: LookAheadResult = { stopLineDistance: null, stopReason: null, leadVehicle: null, boxHoldDistance: null };
     const originEdge = this._edgeById(query.edgeId);
 
     if (!originEdge) {
@@ -322,7 +325,9 @@ export class TrafficSystem {
       }
     }
 
-    result.leadVehicle = this._leadOnRoute(route, offsets, query.distanceAlongEdge, horizon, origin, matched);
+    const entry = this._entryMovement(query, originEdge.index, originLane);
+    result.leadVehicle = this._leadOnRoute(route, lanes, offsets, entry, query.distanceAlongEdge, horizon, origin, matched);
+    result.boxHoldDistance = this._boxHold(route, query.distanceAlongEdge, horizon, result.leadVehicle, matched?.speed ?? 0);
 
     return result;
   }
@@ -1199,7 +1204,7 @@ export class TrafficSystem {
       const first = this._firstOnLane(edgeIndex, lane, -1, npc.id);
 
       if (first) {
-        return base + first.distance >= need || first.speed > 2.5;
+        return base + first.distance >= need || first.speed > exitRoomSpeedMps;
       }
 
       base += edge.length;
@@ -2063,9 +2068,118 @@ export class TrafficSystem {
     return false;
   }
 
+  private _boxHold(route: readonly number[], startDistance: number, horizon: number, lead: LookAheadResult['leadVehicle'], speed: number): number | null {
+    if (!lead || lead.speed > exitRoomSpeedMps) {
+      return null;
+    }
+
+    let travelled = 0;
+
+    for (let routeIndex = 0; routeIndex < route.length; routeIndex += 1) {
+      const edge = this._network.edges[route[routeIndex] ?? -1];
+
+      if (!edge || travelled > horizon || travelled > lead.distance) {
+        return null;
+      }
+
+      const fromDistance = routeIndex === 0 ? startDistance : 0;
+      const exit = this._network.edges[route[routeIndex + 1] ?? -1];
+      const control = this._signals.controls[edge.index];
+
+      if (exit && control && Number.isFinite(control.stopDistance) && this._junctions.reserve[edge.toIndex]) {
+        const lineAlong = travelled + control.stopDistance - fromDistance;
+        const holdAlong = lineAlong - frontReachMetres;
+
+        if (holdAlong >= -0.25) {
+          const exitStart = travelled + edge.length - fromDistance;
+          const need = (this._junctions.startZone[exit.index] ?? 0) + exitClearMetres + vehicleLengthMetres + 1;
+
+          if (lead.distance <= holdAlong + 0.5 || lead.distance - exitStart >= need) {
+            return null;
+          }
+
+          const canStop = holdAlong <= 0.05 || (speed * speed) / (2 * holdAlong) <= releaseDecel;
+
+          return canStop ? Math.max(0, lineAlong) : null;
+        }
+      }
+
+      travelled += Math.max(0, edge.length - fromDistance);
+    }
+
+    return null;
+  }
+
+  private _entryMovement(query: LookAheadQuery, edgeIndex: number, lane: number): Movement | undefined {
+    const previousId = query.edgeIds[query.edgeIds.indexOf(query.edgeId) - 1];
+    const previousIndex = previousId === undefined ? undefined : this._network.edgeIndexById.get(previousId);
+    const node = this._network.edges[edgeIndex]?.fromIndex ?? -1;
+    let fallback: Movement | undefined;
+
+    if (previousIndex === undefined) {
+      return undefined;
+    }
+
+    for (const movementId of this._junctions.movementsByNode[node] ?? []) {
+      const movement = this._junctions.movements[movementId];
+
+      if (!movement || movement.fromEdge !== previousIndex || movement.toEdge !== edgeIndex) {
+        continue;
+      }
+
+      if (movement.toLane === lane) {
+        return movement;
+      }
+
+      fallback ??= movement;
+    }
+
+    return fallback;
+  }
+
+  private _crossingOnOurPath(
+    route: readonly number[],
+    lanes: readonly number[],
+    entry: Movement | undefined,
+    routeIndex: number,
+    edge: EdgeGeometry,
+    distanceOnEdge: number,
+    x: number,
+    y: number,
+  ): boolean {
+    const movements: Movement[] = [];
+    const nextIndex = route[routeIndex + 1];
+    const previousIndex = route[routeIndex - 1];
+
+    if (nextIndex !== undefined && distanceOnEdge >= edge.length - (this._junctions.endZone[edge.index] ?? 0) - junctionSlackMetres) {
+      const outgoing = this._junctions.movements[findMovement(this._junctions, edge.index, lanes[routeIndex] ?? 0, nextIndex)];
+
+      if (outgoing && outgoing.span > 0) {
+        movements.push(outgoing);
+      }
+    }
+
+    if (distanceOnEdge <= (this._junctions.startZone[edge.index] ?? 0) + junctionSlackMetres) {
+      const incoming =
+        previousIndex === undefined ? entry : this._junctions.movements[findMovement(this._junctions, previousIndex, lanes[routeIndex - 1] ?? 0, edge.index)];
+
+      if (incoming && incoming.span > 0) {
+        movements.push(incoming);
+      }
+    }
+
+    if (movements.length === 0) {
+      return true;
+    }
+
+    return movements.some((movement) => sweepNear(movement, x, y, stationaryFootprint));
+  }
+
   private _leadOnRoute(
     route: readonly number[],
+    lanes: readonly number[],
     offsets: readonly number[],
+    entry: Movement | undefined,
     startDistance: number,
     horizon: number,
     origin: LanePoint,
@@ -2109,7 +2223,9 @@ export class TrafficSystem {
         const sideways = 0.9 * Math.abs(Math.cos(relative)) + 2.25 * Math.abs(Math.sin(relative));
         const lateralGap = Math.abs(projection.offset - (offsets[routeIndex] ?? 0)) - sideways;
 
-        if (overshoot < 1 && lateralGap < 1.2) {
+        const crossing = Math.abs(relative) > crossingHeadingRadians;
+
+        if (overshoot < 1 && lateralGap < 1.2 && (!crossing || this._crossingOnOurPath(route, lanes, entry, routeIndex, edge, projection.distance, other.x, other.y))) {
           const along = travelled + projection.distance - fromDistance - lengthwise + 1;
 
           if (along > 0.2 && along <= horizon && (!best || along < best.distance)) {
