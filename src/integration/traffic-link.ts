@@ -26,6 +26,7 @@ const lookAheadHorizonMeters = 90;
 const candidateEdgeCount = 4;
 const onEdgeLateralMeters = 8;
 const edgeEndSlackMeters = 0.5;
+const maxRouteLateralMeters = 15;
 
 export class RobotaxiTrafficLink {
   private readonly world: World;
@@ -42,7 +43,8 @@ export class RobotaxiTrafficLink {
   }
 
   public externalVehicle(vehicle: IVehicleState): ExternalVehicle {
-    return {
+    const projection = this.lastProjection;
+    const external: ExternalVehicle = {
       id: robotaxiExternalId,
       x: vehicle.x,
       y: vehicle.y,
@@ -51,6 +53,16 @@ export class RobotaxiTrafficLink {
       length: robotaxiLengthMeters,
       width: robotaxiWidthMeters,
     };
+
+    if (projection) {
+      external.routePlacement = {
+        edgeId: projection.edgeId,
+        distanceAlongEdge: projection.distanceAlongEdge,
+        laneOffsetMeters: projection.laneOffsetMeters,
+      };
+    }
+
+    return external;
   }
 
   public getLastResult(): LookAheadResult | null {
@@ -64,18 +76,19 @@ export class RobotaxiTrafficLink {
   public sense(vehicle: IVehicleState, route: readonly string[] | null): ITrafficSituation | null {
     const projection = route ? this.project(vehicle, route) : null;
     this.lastProjection = projection;
+    const placement = projection ?? (route ? this.traffic.locate(vehicle.x, vehicle.y, vehicle.heading) : null);
 
-    if (!projection) {
+    if (!placement) {
       this.lastResult = null;
 
       return null;
     }
 
     const result = this.traffic.lookAhead({
-      edgeIds: this.routeEdgeIds,
-      edgeId: projection.edgeId,
-      distanceAlongEdge: projection.distanceAlongEdge,
-      laneOffsetMeters: projection.laneOffsetMeters,
+      edgeIds: projection ? this.routeEdgeIds : [placement.edgeId],
+      edgeId: placement.edgeId,
+      distanceAlongEdge: placement.distanceAlongEdge,
+      laneOffsetMeters: placement.laneOffsetMeters,
       horizonMeters: lookAheadHorizonMeters,
     });
     this.lastResult = result;
@@ -126,9 +139,11 @@ export class RobotaxiTrafficLink {
       }
     }
 
-    if (best) {
-      this.routeIndex = best.routeIndex;
+    if (!best || best.lateralMeters > maxRouteLateralMeters) {
+      return null;
     }
+
+    this.routeIndex = best.routeIndex;
 
     return best;
   }

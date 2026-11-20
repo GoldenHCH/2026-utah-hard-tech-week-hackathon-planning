@@ -36,9 +36,11 @@ import { buildSignalSystem, phaseAt, readIntersectionHints } from './signals';
 import type { ApproachKind, SignalSystem } from './signals';
 import type {
   CrossingZone,
+  ExternalRoutePlacement,
   ExternalVehicle,
   LookAheadQuery,
   LookAheadResult,
+  NetworkPlacement,
   NpcVehicleState,
   SignalHeadState,
   SignalPhase,
@@ -46,6 +48,11 @@ import type {
   TrafficMetrics,
   TrafficSystemOptions,
 } from './types';
+
+interface PendingStop {
+  node: number;
+  lineAlong: number;
+}
 
 interface TrackedExternal {
   id: string;
@@ -67,6 +74,8 @@ interface TrackedExternal {
   key: number;
   lookRoute: number[];
   deniedCrossings: Set<number>;
+  routePlacement: ExternalRoutePlacement | null;
+  pendingStop: PendingStop | null;
 }
 
 interface Gate {
@@ -146,6 +155,7 @@ const spawnExternalClearance = 15;
 const exitRoomSpeedMps = 2.5;
 const crossingHeadingRadians = Math.PI / 4;
 const junctionSlackMetres = 2;
+const stopSignReachMetres = 2;
 
 export class TrafficSystem {
   private readonly _network: RoadNetwork;
@@ -283,6 +293,7 @@ export class TrafficSystem {
 
     if (matched) {
       matched.lookRoute = route;
+      matched.pendingStop = null;
     }
 
     const lanes: number[] = [];
@@ -332,6 +343,17 @@ export class TrafficSystem {
     return result;
   }
 
+  public locate(x: number, y: number, heading: number): NetworkPlacement | null {
+    const projection = projectOntoNetwork(this._network, x, y, heading, true) ?? projectOntoNetwork(this._network, x, y, heading, false);
+    const edge = projection ? this._network.edges[projection.edgeIndex] : undefined;
+
+    if (!projection || !edge) {
+      return null;
+    }
+
+    return { edgeId: edge.id, distanceAlongEdge: projection.distance, laneOffsetMeters: projection.offset };
+  }
+
   public crossings(): readonly CrossingZone[] {
     return this._junctions.crossings.map((crossing) => ({
       x: crossing.x,
@@ -362,6 +384,7 @@ export class TrafficSystem {
       track.dwellTime = 0;
       track.satisfiedNodes.clear();
       track.deniedCrossings.clear();
+      track.pendingStop = null;
     }
 
     this._npcs = this._spawn();
@@ -1719,24 +1742,29 @@ export class TrafficSystem {
       const edge = track.projected ? this._network.edges[track.edgeIndex] : undefined;
       const control = edge ? this._signals.controls[edge.index] : undefined;
 
-      if (edge && control && control.kind === 'stop' && Number.isFinite(control.rearStopLimit)) {
-        const nearLine =
-          track.speed < stoppedSpeedMps && track.distance >= control.rearStopLimit - 2 && track.distance <= control.stopDistance + 0.5;
+      const projectedNearLine =
+        edge !== undefined &&
+        control !== undefined &&
+        control.kind === 'stop' &&
+        Number.isFinite(control.rearStopLimit) &&
+        track.distance >= control.rearStopLimit - 2 &&
+        track.distance <= control.stopDistance + 0.5;
+      const pending = track.pendingStop;
+      const stopNode = projectedNearLine && edge ? edge.toIndex : pending && pending.lineAlong <= frontReachMetres + stopSignReachMetres ? pending.node : -1;
 
-        if (nearLine) {
-          if (track.dwellNode !== edge.toIndex) {
-            track.dwellNode = edge.toIndex;
-            track.dwellTime = 0;
-          }
-
-          track.dwellTime += dt;
-
-          if (track.dwellTime >= stopDwellSeconds) {
-            track.satisfiedNodes.add(edge.toIndex);
-          }
-        } else if (track.speed >= stoppedSpeedMps) {
+      if (stopNode >= 0 && track.speed < stoppedSpeedMps) {
+        if (track.dwellNode !== stopNode) {
+          track.dwellNode = stopNode;
           track.dwellTime = 0;
         }
+
+        track.dwellTime += dt;
+
+        if (track.dwellTime >= stopDwellSeconds) {
+          track.satisfiedNodes.add(stopNode);
+        }
+      } else if (track.speed >= stoppedSpeedMps) {
+        track.dwellTime = 0;
       }
 
       for (const nodeIndex of [...track.satisfiedNodes]) {
@@ -1777,6 +1805,8 @@ export class TrafficSystem {
         key: this._nextExternalKey,
         lookRoute: [],
         deniedCrossings: new Set<number>(),
+        routePlacement: null,
+        pendingStop: null,
       };
 
       if (track.key === this._nextExternalKey) {
@@ -1791,6 +1821,7 @@ export class TrafficSystem {
       track.width = vehicle.width;
       track.cx = vehicle.x + Math.cos(vehicle.heading) * centreOffsetMetres;
       track.cy = vehicle.y + Math.sin(vehicle.heading) * centreOffsetMetres;
+      track.routePlacement = vehicle.routePlacement ?? null;
       this._externalById.set(vehicle.id, track);
       next.push(track);
     }
@@ -1811,7 +1842,7 @@ export class TrafficSystem {
       const edge = projection ? this._network.edges[projection.edgeIndex] : undefined;
 
       if (!projection || !edge) {
-        track.projected = false;
+        this._placeOnRoute(track);
         continue;
       }
 
@@ -1820,6 +1851,22 @@ export class TrafficSystem {
       track.distance = projection.distance;
       track.laneIndex = nearestTravelLane(edge, projection.offset);
     }
+  }
+
+  private _placeOnRoute(track: TrackedExternal): void {
+    const placement = track.routePlacement;
+    const edge = placement ? this._edgeById(placement.edgeId) : undefined;
+
+    if (!placement || !edge) {
+      track.projected = false;
+
+      return;
+    }
+
+    track.projected = true;
+    track.edgeIndex = edge.index;
+    track.distance = Math.min(Math.max(placement.distanceAlongEdge, 0), edge.length);
+    track.laneIndex = nearestTravelLane(edge, placement.laneOffsetMeters);
   }
 
   private _rebuildBuckets(): void {
@@ -2001,6 +2048,10 @@ export class TrafficSystem {
       }
     } else if (control.kind === 'stop' && !matched?.satisfiedNodes.has(nodeIndex)) {
       reason = 'stop-sign';
+
+      if (matched) {
+        matched.pendingStop = { node: nodeIndex, lineAlong: along };
+      }
     }
 
     if (!reason && this._mustYield(nodeIndex, edge, move, levelOf(control.kind), matched)) {

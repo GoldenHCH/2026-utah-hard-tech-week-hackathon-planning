@@ -13,6 +13,19 @@ export interface ExternalVehicle {
   speed: number;
   length: number;
   width: number;
+  routePlacement?: ExternalRoutePlacement;
+}
+
+export interface ExternalRoutePlacement {
+  edgeId: number;
+  distanceAlongEdge: number;
+  laneOffsetMeters: number;
+}
+
+export interface NetworkPlacement {
+  edgeId: number;
+  distanceAlongEdge: number;
+  laneOffsetMeters: number;
 }
 
 export interface NpcVehicleState {
