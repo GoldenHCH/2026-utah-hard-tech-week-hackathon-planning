@@ -15,7 +15,7 @@ import {
 } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { sceneXFromWorld, sceneZFromWorld } from '../coordinates';
-import { createTrafficLightRenderer } from '../traffic-lights';
+import { countTrafficLights, createTrafficLightRenderer } from '../traffic-lights';
 import { VEHICLE_BODY_COUNT } from './catalog';
 import { createVehicleFleetRenderer } from './fleet';
 import type { NpcVehicleRenderState, TrafficLightPhase, TrafficLightRenderState } from './types';
@@ -86,7 +86,7 @@ export function mountVehicleFleetDemo(container: HTMLElement): FleetDemoHandle {
   const cars = createDemoCars();
   const lights = createDemoLights();
   const fleet = createVehicleFleetRenderer();
-  const signals = createTrafficLightRenderer();
+  const signals = createTrafficLightRenderer(countTrafficLights(lights));
   scene.add(fleet.group, signals.group);
 
   const ground = new Mesh(new PlaneGeometry(220, 160), new MeshLambertMaterial({ color: 0x6a7064 }));

@@ -17,8 +17,6 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { sceneXFromWorld, sceneZFromWorld } from './coordinates';
 import type { TrafficLightPhase, TrafficLightRenderState } from './vehicles/types';
 
-export const TRAFFIC_LIGHT_CAPACITY = 256;
-
 const SIGNAL_HEAD_Y = 4.62;
 const SIGNAL_HEAD_Z = 2.35;
 const LAMP_FORWARD_X = 0.2;
@@ -38,7 +36,6 @@ const LAMP_RED = new Color(0xff2d2d);
 const LAMP_YELLOW = new Color(0xffd60a);
 const LAMP_GREEN = new Color(0x30d158);
 
-const HIDDEN_MATRIX = new Matrix4().makeScale(0, 0, 0);
 const LAMP_PLACEMENTS = [
   new Matrix4().makeTranslation(LAMP_FORWARD_X, RED_Y, SIGNAL_HEAD_Z),
   new Matrix4().makeTranslation(LAMP_FORWARD_X, YELLOW_Y, SIGNAL_HEAD_Z),
@@ -46,31 +43,58 @@ const LAMP_PLACEMENTS = [
 ];
 const UP_AXIS = new Vector3(0, 1, 0);
 
-let capacityWarned = false;
+export interface TrafficLightCounts {
+  readonly signals: number;
+  readonly stops: number;
+}
+
+export interface TrafficLightDrawCounts {
+  readonly signals: number;
+  readonly stops: number;
+  readonly lamps: number;
+  readonly grown: number;
+}
 
 export interface TrafficLightRenderer {
   readonly group: Group;
   update(lights: readonly TrafficLightRenderState[]): void;
+  getDrawCounts(): TrafficLightDrawCounts;
+}
+
+interface InstanceSlot {
+  mesh: InstancedMesh;
+}
+
+export function countTrafficLights(lights: readonly TrafficLightRenderState[]): TrafficLightCounts {
+  let signals = 0;
+  let stops = 0;
+
+  for (const light of lights) {
+    if (light.kind === 'stop') {
+      stops += 1;
+    } else {
+      signals += 1;
+    }
+  }
+
+  return { signals, stops };
 }
 
 // heading is the direction the signal faces drivers (their approach heading + PI), matching T4 SignalHeadState.heading.
 // After the yaw, lamp and stop faces look along local +X and the mast arm reaches over the lanes along local +Z
 // from a pole on the right-hand kerb.
-export function createTrafficLightRenderer(): TrafficLightRenderer {
+export function createTrafficLightRenderer(counts: TrafficLightCounts): TrafficLightRenderer {
   const group = new Group();
   group.name = 'traffic-lights';
   const structureMaterial = new MeshLambertMaterial({ vertexColors: true });
-  const signalMesh = createInstances(buildSignalGeometry(), structureMaterial, 'traffic-signal');
-  const stopMesh = createInstances(buildStopSignGeometry(), structureMaterial, 'stop-sign');
+  const signalSlot = createSlot(group, buildSignalGeometry(), structureMaterial, 'traffic-signal', counts.signals);
+  const stopSlot = createSlot(group, buildStopSignGeometry(), structureMaterial, 'stop-sign', counts.stops);
   const lampMaterial = new MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
-  const lampMesh = createInstances(new SphereGeometry(0.115, 16, 12), lampMaterial, 'traffic-lamp');
-  lampMesh.setColorAt(0, LAMP_RED);
-
-  if (lampMesh.instanceColor) {
-    lampMesh.instanceColor.needsUpdate = true;
-  }
-
-  group.add(signalMesh, stopMesh, lampMesh);
+  const lampSlot = createSlot(group, new SphereGeometry(0.115, 16, 12), lampMaterial, 'traffic-lamp', counts.signals);
+  lampSlot.mesh.setColorAt(0, LAMP_RED);
+  let grown = 0;
+  let checkedLights: readonly TrafficLightRenderState[] | null = null;
+  let checkedLength = -1;
 
   const position = new Vector3();
   const quaternion = new Quaternion();
@@ -78,44 +102,51 @@ export function createTrafficLightRenderer(): TrafficLightRenderer {
   const poseMatrix = new Matrix4();
   const lampMatrix = new Matrix4();
 
+  const ensureCapacity = (slot: InstanceSlot, needed: number): void => {
+    if (needed <= slot.mesh.instanceMatrix.count) {
+      return;
+    }
+
+    const capacity = Math.max(needed, slot.mesh.instanceMatrix.count * 2);
+    console.warn(`${slot.mesh.name}: ${needed} instances needed but only ${slot.mesh.instanceMatrix.count} were allocated; growing to ${capacity}.`);
+    replaceMesh(group, slot, capacity);
+    grown += 1;
+  };
+
   return {
     group,
     update(lights) {
+      if (lights !== checkedLights || lights.length !== checkedLength) {
+        const needed = countTrafficLights(lights);
+        ensureCapacity(signalSlot, needed.signals);
+        ensureCapacity(stopSlot, needed.stops);
+        ensureCapacity(lampSlot, needed.signals);
+        checkedLights = lights;
+        checkedLength = lights.length;
+      }
+
+      const signalMesh = signalSlot.mesh;
+      const stopMesh = stopSlot.mesh;
+      const lampMesh = lampSlot.mesh;
       let signalCount = 0;
       let stopCount = 0;
       let lampCount = 0;
 
-      for (let index = 0; index < lights.length; index += 1) {
-        const light = lights[index];
-
-        if (!light) {
-          continue;
-        }
+      for (const light of lights) {
+        writePose(poseMatrix, position, quaternion, scale, light.x, light.y, light.heading);
 
         if (light.kind === 'stop') {
-          if (stopCount >= TRAFFIC_LIGHT_CAPACITY) {
-            warnCapacity();
-            continue;
-          }
-
-          writePose(poseMatrix, position, quaternion, scale, light.x, light.y, light.heading);
           stopMesh.setMatrixAt(stopCount, poseMatrix);
           stopCount += 1;
           continue;
         }
 
-        if (signalCount >= TRAFFIC_LIGHT_CAPACITY) {
-          warnCapacity();
-          continue;
-        }
-
-        writePose(poseMatrix, position, quaternion, scale, light.x, light.y, light.heading);
         signalMesh.setMatrixAt(signalCount, poseMatrix);
         signalCount += 1;
         const placement = lampPlacement(light.phase);
         const color = lampColor(light.phase);
 
-        if (placement && color && lampCount < TRAFFIC_LIGHT_CAPACITY) {
+        if (placement && color) {
           lampMatrix.multiplyMatrices(poseMatrix, placement);
           lampMesh.setMatrixAt(lampCount, lampMatrix);
           lampMesh.setColorAt(lampCount, color);
@@ -123,35 +154,64 @@ export function createTrafficLightRenderer(): TrafficLightRenderer {
         }
       }
 
-      hideTail(signalMesh, signalCount);
-      hideTail(stopMesh, stopCount);
-      hideTail(lampMesh, lampCount);
+      publish(signalMesh, signalCount);
+      publish(stopMesh, stopCount);
+      publish(lampMesh, lampCount);
+    },
+    getDrawCounts() {
+      return {
+        signals: drawnInstances(signalSlot.mesh),
+        stops: drawnInstances(stopSlot.mesh),
+        lamps: drawnInstances(lampSlot.mesh),
+        grown,
+      };
     },
   };
+
+  function drawnInstances(mesh: InstancedMesh): number {
+    return mesh.visible ? Math.min(mesh.count, mesh.instanceMatrix.count) : 0;
+  }
 }
 
-function warnCapacity(): void {
-  if (capacityWarned) {
-    return;
+function createSlot(
+  group: Group,
+  geometry: BufferGeometry,
+  material: MeshLambertMaterial | MeshBasicMaterial,
+  name: string,
+  capacity: number,
+): InstanceSlot {
+  geometry.computeBoundingSphere();
+  const slot = { mesh: createInstances(geometry, material, name, capacity) };
+  group.add(slot.mesh);
+
+  return slot;
+}
+
+function replaceMesh(group: Group, slot: InstanceSlot, capacity: number): void {
+  const previous = slot.mesh;
+  const material = previous.material;
+
+  if (Array.isArray(material) || !(material instanceof MeshLambertMaterial || material instanceof MeshBasicMaterial)) {
+    throw new Error(`Unexpected material on ${previous.name}.`);
   }
 
-  capacityWarned = true;
-  console.warn(`More than ${TRAFFIC_LIGHT_CAPACITY} traffic lights of one kind; the extra ones are not drawn.`);
+  slot.mesh = createInstances(previous.geometry, material, previous.name, capacity);
+
+  if (previous.instanceColor) {
+    slot.mesh.setColorAt(0, LAMP_RED);
+  }
+
+  group.remove(previous);
+  previous.dispose();
+  group.add(slot.mesh);
 }
 
-function createInstances(geometry: BufferGeometry, material: MeshLambertMaterial | MeshBasicMaterial, name: string): InstancedMesh {
-  const mesh = new InstancedMesh(geometry, material, TRAFFIC_LIGHT_CAPACITY);
+function createInstances(geometry: BufferGeometry, material: MeshLambertMaterial | MeshBasicMaterial, name: string, capacity: number): InstancedMesh {
+  const mesh = new InstancedMesh(geometry, material, Math.max(capacity, 1));
   mesh.name = name;
   mesh.frustumCulled = false;
   mesh.count = 0;
   mesh.visible = false;
-
-  for (let index = 0; index < TRAFFIC_LIGHT_CAPACITY; index += 1) {
-    mesh.setMatrixAt(index, HIDDEN_MATRIX);
-  }
-
-  mesh.instanceMatrix.needsUpdate = true;
-  geometry.computeBoundingSphere();
 
   return mesh;
 }
@@ -170,11 +230,7 @@ function writePose(
   target.compose(position, quaternion, scale);
 }
 
-function hideTail(mesh: InstancedMesh, used: number): void {
-  for (let index = used; index < TRAFFIC_LIGHT_CAPACITY; index += 1) {
-    mesh.setMatrixAt(index, HIDDEN_MATRIX);
-  }
-
+function publish(mesh: InstancedMesh, used: number): void {
   mesh.count = used;
   mesh.visible = used > 0;
   mesh.instanceMatrix.needsUpdate = true;
