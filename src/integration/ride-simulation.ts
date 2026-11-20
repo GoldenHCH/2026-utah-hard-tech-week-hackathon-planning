@@ -148,6 +148,10 @@ export class RideSimulation {
   }
 
   public getGovernorState(): ITrafficGovernorState | null {
+    if (!drivingStates.includes(this.driver.getState())) {
+      return null;
+    }
+
     return this.governor?.getState() ?? null;
   }
 
