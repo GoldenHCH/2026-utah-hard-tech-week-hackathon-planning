@@ -151,6 +151,10 @@ export class RideSimulation {
     return this.governor?.getState() ?? null;
   }
 
+  public getTrafficStepFraction(): number {
+    return Math.min(Math.max((this.trafficAccumulatorSeconds + this.accumulatorSeconds) / trafficStepSeconds, 0), 1);
+  }
+
   public getTimeScale(): TimeScale {
     return this.timeScale;
   }

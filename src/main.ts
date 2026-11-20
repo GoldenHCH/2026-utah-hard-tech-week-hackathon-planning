@@ -14,6 +14,7 @@ import type { World } from './simulation/world';
 import type { SignalHeadState, TrafficSystem } from './simulation/traffic';
 import { Hud } from './rendering/hud';
 import type { TrafficLightRenderState } from './rendering/vehicles/types';
+import { createNpcPoseBlender } from './rendering/vehicles/pose-blend';
 import { startWorldRenderer } from './rendering/world-renderer';
 import type { WorldRendererHandle } from './rendering/world-renderer';
 import { DriverToggle } from './ui/driver-toggle';
@@ -152,6 +153,8 @@ async function bootstrap(): Promise<void> {
   const traffic = simulation.getTraffic();
   const trafficLightStates = traffic ? createTrafficLightStates(traffic.signals()) : [];
   let simulationMilliseconds = 0;
+  const npcPoseBlender = createNpcPoseBlender();
+  let clockSeconds = simulation.getSnapshot().window.nowSeconds;
   const neuralAvailable = await loadNeuralDescriptor(simulation);
   const driverToggle = new DriverToggle(hud.driverControlRoot);
   driverToggle.setSelectHandler((kind) => {
@@ -348,6 +351,7 @@ async function bootstrap(): Promise<void> {
 
     syncDemoPins();
     const snapshot = simulation.getSnapshot();
+    clockSeconds = snapshot.window.nowSeconds;
     copyCarState(carState, snapshot.car);
     syncOverlayAndCamera(snapshot);
 
@@ -379,7 +383,7 @@ async function bootstrap(): Promise<void> {
     hud,
     ...(traffic
       ? {
-          getNpcVehicles: () => traffic.vehicles(),
+          getNpcVehicles: () => npcPoseBlender.blend(traffic.vehicles(), simulation.getTrafficStepFraction(), clockSeconds),
           getTrafficLights: () => syncTrafficLightStates(traffic, trafficLightStates),
         }
       : {}),
