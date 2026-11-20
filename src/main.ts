@@ -11,9 +11,8 @@ import { describeRoadLocation, pickRoadLocation, roadLocationAtNode } from './in
 import type { CarState, LandmarkKind, Point } from './simulation/types';
 import { loadWorld } from './simulation/world';
 import type { World } from './simulation/world';
-import type { SignalHeadState, TrafficSystem } from './simulation/traffic';
 import { Hud } from './rendering/hud';
-import type { TrafficLightRenderState } from './rendering/vehicles/types';
+import { createTrafficLightStates, syncTrafficLightStates } from './rendering/traffic-light-states';
 import { createNpcPoseBlender } from './rendering/vehicles/pose-blend';
 import { startWorldRenderer } from './rendering/world-renderer';
 import type { WorldRendererHandle } from './rendering/world-renderer';
@@ -71,31 +70,6 @@ function chooseVehicleCount(): number {
   const coreCount = navigator.hardwareConcurrency ?? 4;
 
   return touchFirst || coreCount < desktopCoreCount ? phoneVehicleCount : desktopVehicleCount;
-}
-
-function createTrafficLightStates(heads: readonly SignalHeadState[]): TrafficLightRenderState[] {
-  return heads.map((head) => ({
-    id: head.id,
-    x: head.x,
-    y: head.y,
-    heading: head.heading,
-    phase: head.phase,
-    ...(head.kind === 'stop' ? { kind: 'stop' as const } : {}),
-  }));
-}
-
-function syncTrafficLightStates(traffic: TrafficSystem, states: TrafficLightRenderState[]): readonly TrafficLightRenderState[] {
-  const heads = traffic.signals();
-
-  heads.forEach((head, index) => {
-    const state = states[index];
-
-    if (state) {
-      state.phase = head.phase;
-    }
-  });
-
-  return states;
 }
 
 function landmarkStop(world: World, simulation: RideSimulation, kind: LandmarkKind): IRideStop {
@@ -389,7 +363,7 @@ async function bootstrap(): Promise<void> {
     ...(traffic
       ? {
           getNpcVehicles: () => npcPoseBlender.blend(traffic.vehicles(), simulation.getTrafficStepFraction(), clockSeconds),
-          getTrafficLights: () => syncTrafficLightStates(traffic, trafficLightStates),
+          getTrafficLights: () => syncTrafficLightStates(traffic.signals(), trafficLightStates),
         }
       : {}),
     onGroundTap: handleGroundTap,
