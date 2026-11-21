@@ -1,23 +1,15 @@
-import {
-  BufferGeometry,
-  Color,
-  Float32BufferAttribute,
-  Group,
-  Mesh,
-  MeshLambertMaterial,
-  Uint32BufferAttribute,
-} from 'three';
+import { Color, Group, Mesh, MeshLambertMaterial } from 'three';
+import type { BufferGeometry } from 'three';
 import type { HighwayType, Point, WorldData, WorldEdge } from '../simulation/types';
 import { sceneXFromWorld, sceneZFromWorld } from './coordinates';
+import { buildRoadMarkings } from './road-markings';
+import type { IRoadMarkings } from './road-markings';
 import { GROUND_LAYER_RENDER_ORDER } from './scene';
+import { TriangleBuffers } from './triangle-buffers';
 
 const ROAD_SURFACE_HEIGHT = 0.05;
-const LANE_MARKING_HEIGHT = 0.07;
 const JUNCTION_SEGMENTS = 12;
 const MINIMUM_MITER_DOT = 0.35;
-const DASH_LENGTH = 3;
-const DASH_PERIOD = 9;
-const DASH_HALF_WIDTH = 0.08;
 
 const HIGHWAY_DRAW_RANK: Record<HighwayType, number> = {
   unclassified: 0,
@@ -34,44 +26,6 @@ const HIGHWAY_COLORS: Record<HighwayType, Color> = {
   secondary: new Color(0x474a50),
   primary: new Color(0x53575e),
 };
-
-const LANE_MARKING_COLOR = new Color(0xc9c9bf);
-
-class TriangleBuffers {
-  readonly positions: number[] = [];
-  readonly colors: number[] = [];
-  readonly indices: number[] = [];
-
-  get vertexCount(): number {
-    return this.positions.length / 3;
-  }
-
-  addVertex(sceneX: number, height: number, sceneZ: number, color: Color): number {
-    const index = this.vertexCount;
-    this.positions.push(sceneX, height, sceneZ);
-    this.colors.push(color.r, color.g, color.b);
-    return index;
-  }
-
-  addTriangle(a: number, b: number, c: number): void {
-    this.indices.push(a, b, c);
-  }
-
-  toGeometry(): BufferGeometry {
-    const geometry = new BufferGeometry();
-    const vertexCount = this.vertexCount;
-    const normals = new Float32Array(vertexCount * 3);
-    for (let vertexIndex = 0; vertexIndex < vertexCount; vertexIndex++) {
-      normals[vertexIndex * 3 + 1] = 1;
-    }
-    geometry.setAttribute('position', new Float32BufferAttribute(this.positions, 3));
-    geometry.setAttribute('normal', new Float32BufferAttribute(normals, 3));
-    geometry.setAttribute('color', new Float32BufferAttribute(this.colors, 3));
-    geometry.setIndex(new Uint32BufferAttribute(this.indices, 1));
-    geometry.computeBoundingSphere();
-    return geometry;
-  }
-}
 
 interface ScenePolyline {
   readonly xs: number[];
@@ -154,76 +108,6 @@ function appendJunctionDisc(buffers: TriangleBuffers, sceneX: number, sceneZ: nu
   }
 }
 
-function appendFlatQuad(
-  buffers: TriangleBuffers,
-  startX: number,
-  startZ: number,
-  endX: number,
-  endZ: number,
-  normalX: number,
-  normalZ: number,
-  halfWidth: number,
-): void {
-  const offsetX = normalX * halfWidth;
-  const offsetZ = normalZ * halfWidth;
-  const startLeft = buffers.addVertex(startX + offsetX, LANE_MARKING_HEIGHT, startZ + offsetZ, LANE_MARKING_COLOR);
-  const startRight = buffers.addVertex(startX - offsetX, LANE_MARKING_HEIGHT, startZ - offsetZ, LANE_MARKING_COLOR);
-  const endLeft = buffers.addVertex(endX + offsetX, LANE_MARKING_HEIGHT, endZ + offsetZ, LANE_MARKING_COLOR);
-  const endRight = buffers.addVertex(endX - offsetX, LANE_MARKING_HEIGHT, endZ - offsetZ, LANE_MARKING_COLOR);
-  buffers.addTriangle(startLeft, endLeft, startRight);
-  buffers.addTriangle(startRight, endLeft, endRight);
-}
-
-function appendLaneDashes(buffers: TriangleBuffers, polyline: ScenePolyline, edge: WorldEdge): void {
-  if (edge.lanes < 2) {
-    return;
-  }
-  const laneWidth = edge.width / edge.lanes;
-  const dividerOffsets: number[] = [];
-  for (let divider = 1; divider < edge.lanes; divider++) {
-    dividerOffsets.push(-edge.width / 2 + divider * laneWidth);
-  }
-
-  let distanceAlongEdge = 0;
-  for (let segmentIndex = 0; segmentIndex < polyline.xs.length - 1; segmentIndex++) {
-    const startX = polyline.xs[segmentIndex] ?? 0;
-    const startZ = polyline.zs[segmentIndex] ?? 0;
-    const endX = polyline.xs[segmentIndex + 1] ?? 0;
-    const endZ = polyline.zs[segmentIndex + 1] ?? 0;
-    const segmentLength = Math.hypot(endX - startX, endZ - startZ);
-    if (segmentLength < 1e-6) {
-      continue;
-    }
-    const directionX = (endX - startX) / segmentLength;
-    const directionZ = (endZ - startZ) / segmentLength;
-    const [normalX, normalZ] = segmentNormal(polyline, segmentIndex);
-    const segmentStart = distanceAlongEdge;
-    const segmentEnd = distanceAlongEdge + segmentLength;
-    for (let dashStart = Math.floor(segmentStart / DASH_PERIOD) * DASH_PERIOD; dashStart < segmentEnd; dashStart += DASH_PERIOD) {
-      const clippedStart = Math.max(dashStart, segmentStart) - segmentStart;
-      const clippedEnd = Math.min(dashStart + DASH_LENGTH, segmentEnd) - segmentStart;
-      if (clippedEnd - clippedStart < 0.2) {
-        continue;
-      }
-      for (const offset of dividerOffsets) {
-        const shiftX = normalX * offset;
-        const shiftZ = normalZ * offset;
-        appendFlatQuad(
-          buffers,
-          startX + directionX * clippedStart + shiftX,
-          startZ + directionZ * clippedStart + shiftZ,
-          startX + directionX * clippedEnd + shiftX,
-          startZ + directionZ * clippedEnd + shiftZ,
-          normalX,
-          normalZ,
-          DASH_HALF_WIDTH,
-        );
-      }
-    }
-    distanceAlongEdge = segmentEnd;
-  }
-}
-
 function createFlatLayerMesh(geometry: BufferGeometry, layerIndex: number, name: string): Mesh {
   const mesh = new Mesh(geometry, new MeshLambertMaterial({ vertexColors: true, depthWrite: false }));
   mesh.name = name;
@@ -232,9 +116,8 @@ function createFlatLayerMesh(geometry: BufferGeometry, layerIndex: number, name:
   return mesh;
 }
 
-export function createRoadNetwork(world: WorldData): Group {
+export function createRoadNetwork(world: WorldData, markings: IRoadMarkings = buildRoadMarkings(world)): Group {
   const surfaceBuffersByRank = new Map<number, TriangleBuffers>();
-  const markingBuffers = new TriangleBuffers();
   const junctionByNode = new Map<number, { halfWidth: number; highway: HighwayType }>();
 
   const surfaceBuffersFor = (highway: HighwayType): TriangleBuffers => {
@@ -266,7 +149,6 @@ export function createRoadNetwork(world: WorldData): Group {
     }
     const polyline = toScenePolyline(edge.points);
     appendRibbon(surfaceBuffersFor(edge.highway), polyline, edge.width / 2, HIGHWAY_COLORS[edge.highway]);
-    appendLaneDashes(markingBuffers, polyline, edge);
     recordJunction(edge.from, edge);
     recordJunction(edge.to, edge);
   }
@@ -296,8 +178,8 @@ export function createRoadNetwork(world: WorldData): Group {
     roadGroup.add(createFlatLayerMesh(buffers.toGeometry(), layerIndex, `road-surface-${rank}`));
   });
 
-  if (markingBuffers.vertexCount > 0) {
-    roadGroup.add(createFlatLayerMesh(markingBuffers.toGeometry(), ranks.length, 'lane-markings'));
+  if (markings.vertexCount > 0) {
+    roadGroup.add(createFlatLayerMesh(markings.geometry, ranks.length, 'lane-markings'));
   }
 
   return roadGroup;
