@@ -104,6 +104,7 @@ export class RobotaxiTrafficLink {
     return {
       stopDistanceMeters: result.stopLineDistance,
       stopReason: result.stopReason,
+      stopBlockersWaiting: result.stopBlockersWaiting,
       lead: result.leadVehicle ? { distanceMeters: result.leadVehicle.distance, speedMps: result.leadVehicle.speed } : null,
       boxHold:
         result.boxHoldDistance !== null && result.boxHoldReason !== null ? { distanceMeters: result.boxHoldDistance, cause: result.boxHoldReason } : null,

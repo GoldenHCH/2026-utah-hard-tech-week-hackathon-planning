@@ -90,6 +90,7 @@ export interface LookAheadResult {
   leadVehicle: LookAheadLead | null;
   boxHoldDistance: number | null;
   boxHoldReason: BoxHoldReason | null;
+  stopBlockersWaiting: boolean;
 }
 
 export type BoxHoldReason = 'lead' | 'red';

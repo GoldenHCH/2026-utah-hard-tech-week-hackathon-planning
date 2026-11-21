@@ -52,6 +52,8 @@ import type {
   TrafficSystemOptions,
 } from './types';
 
+type YieldBlock = 'none' | 'stopped' | 'moving';
+
 interface PendingStop {
   node: number;
   lineAlong: number;
@@ -293,7 +295,7 @@ export class TrafficSystem {
   }
 
   public lookAhead(query: LookAheadQuery): LookAheadResult {
-    const result: LookAheadResult = { stopLineDistance: null, stopReason: null, leadVehicle: null, boxHoldDistance: null, boxHoldReason: null };
+    const result: LookAheadResult = { stopLineDistance: null, stopReason: null, leadVehicle: null, boxHoldDistance: null, boxHoldReason: null, stopBlockersWaiting: false };
     const originEdge = this._edgeById(query.edgeId);
 
     if (!originEdge) {
@@ -2134,8 +2136,11 @@ export class TrafficSystem {
       }
     }
 
-    if (!reason && this._mustYield(nodeIndex, edge, move, levelOf(control.kind), matched)) {
+    const block = reason ? 'none' : this._yieldBlock(nodeIndex, edge, move, levelOf(control.kind), matched);
+
+    if (block !== 'none') {
       reason = 'yield';
+      result.stopBlockersWaiting = block === 'stopped';
     }
 
     if (reason) {
@@ -2144,11 +2149,17 @@ export class TrafficSystem {
     }
   }
 
-  private _mustYield(nodeIndex: number, edge: EdgeGeometry, move: Movement | undefined, level: number, matched: TrackedExternal | undefined): boolean {
+  private _yieldBlock(nodeIndex: number, edge: EdgeGeometry, move: Movement | undefined, level: number, matched: TrackedExternal | undefined): YieldBlock {
     const candidates = move ? [move] : (this._junctions.movementsByNode[nodeIndex] ?? [])
       .map((id) => this._junctions.movements[id])
       .filter((candidate): candidate is Movement => candidate !== undefined && candidate.fromEdge === edge.index && !candidate.reversing);
     const high = move ? move.turn === 'straight' || move.turn === 'right' : false;
+    let block: YieldBlock = 'none';
+    const note = (speed: number): boolean => {
+      block = speed >= stoppedSpeedMps ? 'moving' : 'stopped';
+
+      return block === 'moving';
+    };
 
     for (const ours of candidates) {
       const moves = this._entryMove[nodeIndex] ?? [];
@@ -2157,16 +2168,16 @@ export class TrafficSystem {
       for (let entry = 0; entry < moves.length; entry += 1) {
         const owner = owners[entry] ?? -1;
 
-        if (!this._waitingOnUs(owner, ours) && this._entryConflicts(ours, owner, moves[entry] ?? -1)) {
-          return true;
+        if (!this._waitingOnUs(owner, ours) && this._entryConflicts(ours, owner, moves[entry] ?? -1) && note(this._npcs[owner]?.speed ?? 0)) {
+          return block;
         }
       }
 
       for (const externalIndex of this._entryExternals[nodeIndex] ?? []) {
         const external = this._externals[externalIndex];
 
-        if (external && external !== matched && this._externalConflicts(external, nodeIndex, ours, -1, -1)) {
-          return true;
+        if (external && external !== matched && this._externalConflicts(external, nodeIndex, ours, -1, -1) && note(external.speed)) {
+          return block;
         }
       }
 
@@ -2186,19 +2197,19 @@ export class TrafficSystem {
           continue;
         }
 
-        if (movementsConflict(this._junctions, ours.id, theirs.move)) {
-          return true;
+        if (movementsConflict(this._junctions, ours.id, theirs.move) && note(other.speed)) {
+          return block;
         }
       }
 
       for (const external of this._externals) {
-        if (external !== matched && this._externalThreat(external, nodeIndex, level, high, ours)) {
-          return true;
+        if (external !== matched && this._externalThreat(external, nodeIndex, level, high, ours) && note(external.speed)) {
+          return block;
         }
       }
     }
 
-    return false;
+    return block;
   }
 
   private _boxHold(

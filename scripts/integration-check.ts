@@ -3,6 +3,9 @@ import { createNeuralPolicy, validateDrivingPolicyModel } from '../src/autonomy/
 import type { IControlPolicyDescriptor } from '../src/autonomy/learned/types';
 import { planTrip } from '../src/autonomy/planner';
 import { predictSignalDelaySeconds } from '../src/autonomy/signal-delay';
+import { createTrafficGovernor, defaultTrafficGovernorParameters } from '../src/autonomy/traffic-governor';
+import type { ControlPolicy } from '../src/autonomy/learned/types';
+import { defaultVehicleParameters } from '../src/autonomy/types';
 import type { IRoadLocation } from '../src/autonomy/types';
 import { DemoScenario } from '../src/integration/demo-scenario';
 import { RideSimulation } from '../src/integration/ride-simulation';
@@ -54,6 +57,7 @@ interface IRunStats {
   longestHoldSeconds: number;
   longestHoldCause: string;
   heldSeconds: number;
+  deadlockReleases: number;
 }
 
 interface IScriptedCar {
@@ -98,6 +102,8 @@ const phantomMaxLeadHoldSeconds = 5;
 const phantomCrossLaneOffsets = [3.5, 7];
 const crossingObstacleCase = { inEdge: 1469, outEdge: 1471, approachMeters: 60, offsetsMeters: [2.5, 3.0, 3.3], anglesDegrees: [60, 90], extraSeconds: 90 };
 const crossingObstacleId = 'stalled-crossing-car';
+const yieldRelease = { lineMeters: 20, limitSeconds: 120, stepSeconds: 0.02, interruptAfterReleaseSeconds: 0.5, interruptSeconds: 15 };
+const yieldBlockerCheck = { otherId: 'priority-car', creditSeconds: 1.5, movingSpeedMps: 6 };
 const offEdgeStop = { edgeId: 56, x: -106.3, y: -353.8, heading: Math.PI, distance: 216.71, laneOffset: 8.75 };
 const offEdgeReleaseSeconds = 1.5;
 const farOffRouteMeters = 50;
@@ -144,6 +150,7 @@ function newStats(label: string): IRunStats {
     longestHoldSeconds: 0,
     longestHoldCause: 'none',
     heldSeconds: 0,
+    deadlockReleases: 0,
   };
 }
 
@@ -433,6 +440,8 @@ class RunMonitor {
     if (governor?.holding) {
       this.stats.governorHoldSteps += 1;
     }
+
+    this.stats.deadlockReleases = governor?.deadlockReleases ?? 0;
 
     const stopCause = governor?.holding && car.speed < 0.1 && snapshot.isDriving ? governor.cause : null;
 
@@ -985,6 +994,114 @@ function checkCrossingObstacles(world: World): void {
   );
 }
 
+function simulateYieldHold(blockersWaiting: (seconds: number, releasedAtSeconds: number | null) => boolean): { releasedAtSeconds: number | null; enteredAtSeconds: number | null; releases: number; enteredWhileMoving: boolean } {
+  let now = 0;
+  let position = 0;
+  let speed = 0;
+  let releasedAtSeconds: number | null = null;
+  let enteredAtSeconds: number | null = null;
+  let enteredWhileMoving = false;
+  let waiting = blockersWaiting(0, null);
+  const inner: ControlPolicy = (_vehicle, _path, _profile, tracking) => ({
+    command: { steeringAngle: 0, acceleration: 1.5 },
+    tracking,
+    crossTrackErrorMeters: 0,
+    distanceAlongPathMeters: 0,
+    remainingDistanceMeters: 0,
+    targetSpeedMps: 10,
+  });
+  const governor = createTrafficGovernor(
+    inner,
+    () => {
+      const ahead = yieldRelease.lineMeters - position;
+
+      return { stopDistanceMeters: ahead >= -0.25 ? Math.max(0, ahead) : null, stopReason: ahead >= -0.25 ? 'yield' : null, stopBlockersWaiting: waiting, lead: null, boxHold: null };
+    },
+    {},
+    () => now,
+  );
+
+  while (now < yieldRelease.limitSeconds && enteredAtSeconds === null) {
+    waiting = blockersWaiting(now, releasedAtSeconds);
+    const output = governor.policy({ x: position, y: 0, heading: 0, speed, steeringAngle: 0 }, { points: [], totalLengthMeters: 0 }, { distancesMeters: [], targetSpeedsMps: [] }, { nearestIndex: 0 }, defaultVehicleParameters);
+
+    if (releasedAtSeconds === null && governor.getState().deadlockReleases > 0) {
+      releasedAtSeconds = now;
+    }
+
+    speed = Math.max(0, speed + output.command.acceleration * yieldRelease.stepSeconds);
+    position += speed * yieldRelease.stepSeconds;
+    now += yieldRelease.stepSeconds;
+
+    if (position + defaultTrafficGovernorParameters.frontReachMeters > yieldRelease.lineMeters) {
+      enteredAtSeconds = now;
+      enteredWhileMoving = !waiting;
+    }
+  }
+
+  return { releasedAtSeconds, enteredAtSeconds, releases: governor.getState().deadlockReleases, enteredWhileMoving };
+}
+
+function checkYieldRelease(world: World): void {
+  const moving = simulateYieldHold(() => false);
+  const stopped = simulateYieldHold(() => true);
+  const interrupted = simulateYieldHold((seconds, releasedAt) => releasedAt === null || seconds < releasedAt + yieldRelease.interruptAfterReleaseSeconds || seconds > releasedAt + yieldRelease.interruptAfterReleaseSeconds + yieldRelease.interruptSeconds);
+  const describe = (run: ReturnType<typeof simulateYieldHold>): string =>
+    `${run.releases} releases, ${run.releasedAtSeconds === null ? 'never released' : `released at ${run.releasedAtSeconds.toFixed(1)} s`}, ${run.enteredAtSeconds === null ? 'never entered' : `entered at ${run.enteredAtSeconds.toFixed(1)} s`}`;
+  record(
+    `yield hold: no ${defaultTrafficGovernorParameters.deadlockReleaseSeconds} s release while a priority car is moving`,
+    moving.releases === 0 && moving.enteredAtSeconds === null,
+    `look-ahead reports a moving blocker for ${yieldRelease.limitSeconds} s: ${describe(moving)}`,
+  );
+  record(
+    `yield hold: released after ${defaultTrafficGovernorParameters.deadlockReleaseSeconds} s when every blocker is stopped, re-held if one starts moving`,
+    stopped.releases === 1 && stopped.enteredAtSeconds !== null && interrupted.enteredAtSeconds !== null && !interrupted.enteredWhileMoving && interrupted.releases === 2,
+    `only stopped mutual waiters: ${describe(stopped)}; a priority car starts moving ${yieldRelease.interruptAfterReleaseSeconds} s after the release for ${yieldRelease.interruptSeconds} s: ${describe(interrupted)}, entered while it moved ${interrupted.enteredWhileMoving ? 'yes' : 'no'}`,
+  );
+
+  const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
+  const approach = world.edgeById(offEdgeStop.edgeId);
+  const node = world.nodeById(approach.to);
+  const cross = world.incomingEdges(approach.to).find((edge) => edge.id !== approach.id && edge.id !== approach.oppositeEdgeId);
+  const query = { edgeIds: [offEdgeStop.edgeId], edgeId: offEdgeStop.edgeId, distanceAlongEdge: offEdgeStop.distance, laneOffsetMeters: offEdgeStop.laneOffset, horizonMeters: 90 };
+  const robotaxi: ExternalVehicle = {
+    id: 'robotaxi',
+    x: offEdgeStop.x,
+    y: offEdgeStop.y,
+    heading: offEdgeStop.heading,
+    speed: 0,
+    length: 4.5,
+    width: 1.8,
+    routePlacement: { edgeId: offEdgeStop.edgeId, distanceAlongEdge: offEdgeStop.distance, laneOffsetMeters: offEdgeStop.laneOffset },
+  };
+  const crossEnd = cross?.points[cross.points.length - 1];
+  const crossBefore = cross?.points[cross.points.length - 2];
+  const crossHeading = crossEnd && crossBefore ? Math.atan2(crossEnd[1] - crossBefore[1], crossEnd[0] - crossBefore[0]) : 0;
+  const outcomes: string[] = [];
+  let classified = cross !== undefined;
+
+  for (const speed of [0, yieldBlockerCheck.movingSpeedMps]) {
+    traffic.reset();
+
+    for (let elapsed = 0; elapsed < yieldBlockerCheck.creditSeconds; elapsed += 0.1) {
+      traffic.lookAhead(query);
+      traffic.step(0.1, [robotaxi]);
+    }
+
+    const other: ExternalVehicle = { id: yieldBlockerCheck.otherId, x: node.x, y: node.y, heading: crossHeading, speed, length: 4.5, width: 1.8 };
+    traffic.step(0.1, [robotaxi, other]);
+    const result = traffic.lookAhead(query);
+    classified = classified && result.stopReason === 'yield' && result.stopBlockersWaiting === (speed === 0);
+    outcomes.push(`car in the box at ${speed} m/s: ${result.stopReason ?? 'clear'}, blockers ${result.stopBlockersWaiting ? 'all stopped' : 'moving'}`);
+  }
+
+  record(
+    'yield look-ahead tells a stopped blocker from a moving one',
+    classified,
+    `robotaxi credited at the Market Street stop line (node ${approach.to}), car from edge ${cross?.id ?? 'none'} in the box: ${outcomes.join('; ')}`,
+  );
+}
+
 function checkOffEdgeStopSign(world: World): void {
   const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
   const query = { edgeIds: [offEdgeStop.edgeId], edgeId: offEdgeStop.edgeId, distanceAlongEdge: offEdgeStop.distance, laneOffsetMeters: offEdgeStop.laneOffset, horizonMeters: 90 };
@@ -1070,6 +1187,7 @@ function main(): void {
   runs.push(runMutualWaitCase(world));
   checkOffEdgeStopSign(world);
   checkCrossingObstacles(world);
+  checkYieldRelease(world);
 
   console.log(`\nTraffic on: seed ${trafficSeed}, ${vehicleCount} NPCs (set NPCS or pass a count), sampled every ${physicsStepSeconds} s physics step\n`);
   console.log('Run                        steps  overlaps  min ctr  signals  red  stop signs  real stops  crossings  conflicts  yield holds  red stops  lead stops  lead hold  any hold  fallbacks');
@@ -1113,7 +1231,7 @@ function main(): void {
     `longest continuous hold ${longestHold.longestHoldSeconds.toFixed(1)} s sim (${longestHold.longestHoldCause}, ${longestHold.label}); limit is one 41.5 s red plus one more 75 s cycle for a queue that misses a green`,
   );
   const fallbacks = runs.flatMap((run) => run.fallbacks.map((reason) => `${run.label}: ${reason}`));
-  record('zero safety fallbacks with traffic on', fallbacks.length === 0, fallbacks.length === 0 ? `0 fallbacks; governor held on ${total((run) => run.governorHoldSteps)} steps` : fallbacks.join('; '));
+  record('zero safety fallbacks with traffic on', fallbacks.length === 0, fallbacks.length === 0 ? `0 fallbacks; governor held on ${total((run) => run.governorHoldSteps)} steps; ${total((run) => run.deadlockReleases)} yield deadlock releases` : fallbacks.join('; '));
 
   const nameWidth = Math.max(...rows.map((row) => row.name.length), 5);
   console.log(`\n${'Check'.padEnd(nameWidth)}  Result  Details`);
