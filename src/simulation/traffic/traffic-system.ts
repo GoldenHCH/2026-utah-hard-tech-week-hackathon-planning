@@ -17,7 +17,7 @@ import {
   sweepNear,
 } from './junctions';
 import type { CrossingEntry, JunctionGeometry, Movement } from './junctions';
-import { buildRoadNetwork, nearestTravelLane, poseOnLane, poseWithOffset, projectOntoNetwork, wrapAngle } from './lanes';
+import { buildRoadNetwork, headingsAlign, nearestTravelLane, poseOnLane, poseWithOffset, projectOntoEdge, projectOntoNetwork, wrapAngle } from './lanes';
 import type { EdgeGeometry, LanePoint, RoadNetwork } from './lanes';
 import {
   collectSpawnSlots,
@@ -176,6 +176,9 @@ const corridorStepMetres = 1;
 const externalMatchMetres = 12;
 const spawnExternalClearance = 15;
 const exitRoomSpeedMps = 2.5;
+const exitSearchMetres = 20;
+const exitJoinToleranceMetres = 0.25;
+const exitJoinHeadingRadians = Math.PI / 4;
 const stopSignReachMetres = 2;
 const oncomingPassMetres = 2.1;
 const oncomingHeadingRadians = (3 * Math.PI) / 4;
@@ -399,7 +402,7 @@ export class TrafficSystem {
     result.leadVehicle = this._obstacleOnPath(path, body, horizon, matched);
     const routeStart = query.edgeIds.indexOf(query.edgeId);
     const routeEnd = routeStart >= 0 && routeStart + route.length === query.edgeIds.length ? query.routeEndDistance : undefined;
-    this._boxHold(result, route, query.distanceAlongEdge, horizon, matched, routeEnd, body);
+    this._boxHold(result, route, query.distanceAlongEdge, horizon, matched, routeEnd, body, path);
 
     return result;
   }
@@ -2540,6 +2543,7 @@ export class TrafficSystem {
     matched: TrackedExternal | undefined,
     routeEnd: number | undefined,
     body: VehicleBody,
+    path: DrivenPath,
   ): void {
     const speed = matched?.speed ?? 0;
     let travelled = 0;
@@ -2564,7 +2568,7 @@ export class TrafficSystem {
           const canStop = holdAlong <= 0.05 || (speed * speed) / (2 * holdAlong) <= releaseDecel;
           const endOnExit = routeIndex + 1 === route.length - 1 ? routeEnd : undefined;
           const oncoming = this._oncomingOnNarrowRoad(exit);
-          const leadBlocks = this._leadBlocksExit(result.leadVehicle, holdAlong, exitStart, exit, endOnExit) || oncoming;
+          const leadBlocks = this._leadBlocksExit(result.leadVehicle, holdAlong, this._exitStartOnPath(path, exit, exitStart), exit, endOnExit) || oncoming;
           const reason: BoxHoldReason | null = !this._exitChainClear(exit, endOnExit, exitStart, speed) ? 'red' : leadBlocks ? 'lead' : null;
 
           if (reason && canStop) {
@@ -2631,6 +2635,31 @@ export class TrafficSystem {
     }
 
     return Number.POSITIVE_INFINITY;
+  }
+
+  private _exitStartOnPath(path: DrivenPath, exit: EdgeGeometry, routeExitStart: number): number {
+    const startZone = this._junctions.startZone[exit.index] ?? 0;
+
+    for (let index = path.startIndex; index < path.endIndex; index += 1) {
+      const travel = (path.pointDistance[index] ?? 0) - path.startDistance;
+
+      if (travel < routeExitStart - exitSearchMetres) {
+        continue;
+      }
+
+      if (travel > routeExitStart + exitSearchMetres) {
+        break;
+      }
+
+      const heading = path.pointHeading[index] ?? 0;
+      const projection = projectOntoEdge(exit, path.pointX[index] ?? 0, path.pointY[index] ?? 0);
+
+      if (projection.distance >= startZone - exitJoinToleranceMetres && projection.lateral <= exit.width / 2 && headingsAlign(heading, projection.heading, exitJoinHeadingRadians)) {
+        return travel - projection.distance;
+      }
+    }
+
+    return routeExitStart;
   }
 
   private _leadBlocksExit(lead: LookAheadResult['leadVehicle'], holdAlong: number, exitStart: number, exit: EdgeGeometry, endOnExit: number | undefined): boolean {

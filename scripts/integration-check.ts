@@ -121,6 +121,7 @@ const phantomCrossLaneOffsets = [3.5, 7];
 const crossingObstacleCase = { inEdge: 1469, outEdge: 1471, approachMeters: 60, offsetsMeters: [2.5, 3.0, 3.3], anglesDegrees: [60, 90], extraSeconds: 90 };
 const crossingObstacleId = 'stalled-crossing-car';
 const laneMismatchObstacle = { inEdge: 1154, outEdge: 650, approachMeters: 60, intoExitMeters: 4, extraSeconds: 90 };
+const exitRoom = { inEdge: 383, outEdge: 392, approachMeters: 40, exitMeters: 40, roomPastZoneMeters: 8, noRoomPastZoneMeters: 4, id: 'slow-exit-lead' };
 const stopLineClearance = {
   marginMeters: 0.3,
   toleranceMeters: 0.02,
@@ -1190,6 +1191,53 @@ function sweptTargets(world: World): ISweptTarget[] {
   return targets;
 }
 
+function exitRoomHold(world: World, leadRearPastZoneMeters: number): { hold: string; lead: boolean; startZone: number } {
+  const graph = buildRoadGraph(world);
+  const inEdge = world.edgeById(exitRoom.inEdge);
+  const trip = planTrip(
+    graph,
+    { edgeId: String(exitRoom.inEdge), distanceAlongEdgeMeters: inEdge.length - exitRoom.approachMeters },
+    { edgeId: String(exitRoom.outEdge), distanceAlongEdgeMeters: exitRoom.exitMeters },
+  );
+  const network = buildRoadNetwork(world);
+  const geometry = buildJunctionGeometry(network);
+  const startZone = geometry.startZone[network.edgeIndexById.get(exitRoom.outEdge) ?? -1] ?? 0;
+
+  if (trip.kind !== 'found') {
+    return { hold: 'unreachable', lead: false, startZone };
+  }
+
+  const lanePath = buildTripLanePath(graph, trip);
+  const start = lanePath.path.points[0];
+  const lanePlan = lanePath.lanePlans.find((candidate) => candidate.edgeId === String(exitRoom.outEdge));
+
+  if (!start || !lanePlan) {
+    return { hold: 'no path', lead: false, startZone };
+  }
+
+  const reference = startZone + leadRearPastZoneMeters + npcRearMeters;
+  const pose = poseAlong(world.edgeById(exitRoom.outEdge), reference, laneOffsetAt(lanePlan, reference));
+  const obstacle: ExternalVehicle = { id: exitRoom.id, x: pose.x, y: pose.y, heading: pose.heading, speed: 0, length: 2 * halfLengthMeters, width: 2 * halfWidthMeters };
+  const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
+  const link = new RobotaxiTrafficLink(world, traffic);
+  const vehicle: IVehicleState = { x: start.x, y: start.y, heading: start.heading, speed: 0, steeringAngle: 0 };
+  link.project(vehicle, trip.edgeIds);
+  traffic.step(0.1, [link.externalVehicle(vehicle), obstacle]);
+  const situation = link.sense(vehicle, trip.edgeIds, lanePath.lanePlans, lanePath.path);
+
+  return { hold: situation?.boxHold?.cause ?? 'none', lead: situation?.lead !== null && situation?.lead !== undefined, startZone };
+}
+
+function checkExitRoomOnTurn(world: World): void {
+  const room = exitRoomHold(world, exitRoom.roomPastZoneMeters);
+  const noRoom = exitRoomHold(world, exitRoom.noRoomPastZoneMeters);
+  record(
+    'a slow lead just past a turn holds the robotaxi at the line only when its body cannot clear the box',
+    room.lead && noRoom.lead && room.hold === 'none' && noRoom.hold === 'lead',
+    `${exitRoom.inEdge}->${exitRoom.outEdge} right turn on the driver's own path, stopped car on the exit lane with its rear ${exitRoom.roomPastZoneMeters} m past the ${room.startZone.toFixed(1)} m box exit (robotaxi fits behind it): box hold ${room.hold}${room.lead ? '' : ', not seen as a lead'}; rear ${exitRoom.noRoomPastZoneMeters} m past (robotaxi would stop inside the box): box hold ${noRoom.hold}${noRoom.lead ? '' : ', not seen as a lead'}`,
+  );
+}
+
 function checkLaneMismatchObstacle(world: World): void {
   const inEdge = world.edgeById(laneMismatchObstacle.inEdge);
   const ride = (obstacle: ExternalVehicle | null, limitSeconds: number): { pose: IBox | null; overlaps: number; completed: boolean; seconds: number } => {
@@ -2183,6 +2231,7 @@ function main(): void {
   checkCrossingObstacles(world);
   checkSweptObstacles(world);
   checkLaneMismatchObstacle(world);
+  checkExitRoomOnTurn(world);
   checkExceptionWaits(world, checkStopLineClearance(world));
   checkRedLineBackstop(world);
   checkNarrowQueueWait(world);
