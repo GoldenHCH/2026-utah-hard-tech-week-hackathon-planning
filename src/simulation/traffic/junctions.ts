@@ -48,6 +48,7 @@ export interface JunctionGeometry {
   endZone: number[];
   startZone: number[];
   holdSetback: number[];
+  waitOverlap: boolean[];
   movements: Movement[];
   movementsByNode: number[][];
   movementKeys: Map<number, number>;
@@ -69,6 +70,7 @@ const sampleSpacingMetres = 0.5;
 export const holdClearanceMetres = 3.0;
 const holdSetbackMarginMetres = 0.3;
 const setbackStepMetres = 0.05;
+const setbackCoarseStepMetres = 0.25;
 const collinearRadians = (30 * Math.PI) / 180;
 const zoneShareOfEdge = 0.9;
 const maximumBlendMetres = 14;
@@ -365,6 +367,7 @@ export function buildJunctionGeometry(network: RoadNetwork, junctionOverride?: (
     endZone,
     startZone,
     holdSetback: new Array<number>(network.edges.length).fill(0),
+    waitOverlap: new Array<boolean>(network.edges.length).fill(false),
     movements: [],
     movementsByNode: network.nodes.map(() => []),
     movementKeys: new Map<number, number>(),
@@ -416,7 +419,10 @@ export function buildJunctionGeometry(network: RoadNetwork, junctionOverride?: (
       const approach = network.edges[approachIndex];
 
       if (approach) {
-        geometry.holdSetback[approachIndex] = holdSetbackFor(geometry, node, approach);
+        const setback = holdSetbackFor(geometry, approach);
+        const stopLine = approach.length - (geometry.endZone[approachIndex] ?? 0) - setback;
+        geometry.holdSetback[approachIndex] = setback;
+        geometry.waitOverlap[approachIndex] = holdClearance(geometry, approach, holdRearDistance(stopLine)).downstream < obstacleMarginMetres;
       }
     }
   }
@@ -459,14 +465,20 @@ export function holdClearance(geometry: JunctionGeometry, approach: EdgeGeometry
     const pose = poseWithOffset(approach, rear, laneOffsetOf(approach, lane));
     const cx = pose.x + Math.cos(pose.heading) * centreOffsetMetres;
     const cy = pose.y + Math.sin(pose.heading) * centreOffsetMetres;
-    downstream = Math.min(downstream, nearestMovementCentre(geometry, approach.toIndex, cx, cy, (movement) => movement.fromEdge === approach.index));
-    upstream = Math.min(upstream, nearestMovementCentre(geometry, approach.fromIndex, cx, cy, (movement) => movement.toEdge === approach.index));
+    downstream = Math.min(
+      downstream,
+      nearestSweptGap(geometry, approach.toIndex, cx, cy, pose.heading, (movement) => movement.fromEdge === approach.index || movement.toEdge === approach.oppositeIndex),
+    );
+    upstream = Math.min(
+      upstream,
+      nearestSweptGap(geometry, approach.fromIndex, cx, cy, pose.heading, (movement) => movement.toEdge === approach.index || movement.fromEdge === approach.oppositeIndex),
+    );
   }
 
   return { downstream, upstream };
 }
 
-function nearestMovementCentre(geometry: JunctionGeometry, nodeIndex: number, x: number, y: number, skip: (movement: Movement) => boolean): number {
+function nearestSweptGap(geometry: JunctionGeometry, nodeIndex: number, x: number, y: number, heading: number, skip: (movement: Movement) => boolean): number {
   let nearest = Number.POSITIVE_INFINITY;
 
   for (const movementId of geometry.movementsByNode[nodeIndex] ?? []) {
@@ -476,40 +488,57 @@ function nearestMovementCentre(geometry: JunctionGeometry, nodeIndex: number, x:
       continue;
     }
 
-    for (let index = 0; index < movement.px.length; index += 1) {
-      const heading = movement.ph[index] ?? 0;
-      const mx = (movement.px[index] ?? 0) + Math.cos(heading) * centreOffsetMetres;
-      const my = (movement.py[index] ?? 0) + Math.sin(heading) * centreOffsetMetres;
-      nearest = Math.min(nearest, Math.hypot(mx - x, my - y));
-    }
+    nearest = Math.min(nearest, sweepBodyGap(movement, x, y, heading));
   }
 
   return nearest;
 }
 
-function holdSetbackFor(geometry: JunctionGeometry, node: NodeGeometry, approach: EdgeGeometry): number {
+function holdSetbackFor(geometry: JunctionGeometry, approach: EdgeGeometry): number {
   const stopLine = approach.length - (geometry.endZone[approach.index] ?? 0);
-  const shortfall = holdShortfall(geometry, node, approach);
 
-  if (shortfall <= 0) {
+  if (stopLine < frontReachMetres + 1) {
     return 0;
   }
 
-  const limit = Math.min(shortfall + holdSetbackMarginMetres, Math.max(0, stopLine - frontReachMetres - 1));
   const clearanceAt = (setback: number): HoldClearance => holdClearance(geometry, approach, holdRearDistance(stopLine - setback));
-  const upstreamFloor = Math.min(holdClearanceMetres, clearanceAt(0).upstream);
+  const unset = clearanceAt(0);
+
+  if (unset.downstream >= obstacleMarginMetres) {
+    return 0;
+  }
+
+  const limit = Math.max(0, stopLine - frontReachMetres - 1);
+  const upstreamFloor = Math.min(obstacleMarginMetres, unset.upstream);
+  const acceptable = (clearance: HoldClearance): boolean => clearance.downstream >= obstacleMarginMetres && clearance.upstream >= upstreamFloor - 1e-9;
   let fallback = 0;
-  let fallbackScore = Number.NEGATIVE_INFINITY;
+  let fallbackScore = Math.min(unset.downstream, unset.upstream);
 
-  for (let setback = 0; setback <= limit + 1e-9; setback += setbackStepMetres) {
+  for (let coarse = setbackCoarseStepMetres; coarse <= limit + setbackCoarseStepMetres - 1e-9; coarse += setbackCoarseStepMetres) {
+    const setback = Math.min(coarse, limit);
     const clearance = clearanceAt(setback);
-    const score = Math.min(clearance.downstream, clearance.upstream);
 
-    if (clearance.downstream >= holdClearanceMetres && clearance.upstream >= upstreamFloor - 1e-9) {
-      const padded = Math.min(limit, setback + holdSetbackMarginMetres);
+    if (acceptable(clearance)) {
+      let found = setback;
 
-      return clearanceAt(padded).upstream >= upstreamFloor - 1e-9 ? padded : setback;
+      for (let finer = setback - setbackStepMetres; finer > setback - setbackCoarseStepMetres + 1e-9 && finer > 0; finer -= setbackStepMetres) {
+        if (!acceptable(clearanceAt(finer))) {
+          break;
+        }
+
+        found = finer;
+      }
+
+      const padded = Math.min(limit, found + holdSetbackMarginMetres);
+
+      return acceptable(clearanceAt(padded)) ? padded : found;
     }
+
+    if (clearance.upstream < upstreamFloor - 1e-9) {
+      break;
+    }
+
+    const score = Math.min(clearance.downstream, clearance.upstream);
 
     if (score > fallbackScore) {
       fallbackScore = score;

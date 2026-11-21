@@ -131,6 +131,7 @@ export interface TrafficMetrics {
   emergencyBrakeCount: number;
   externalDeadlockRespawnCount: number;
   narrowRoadHoldCount: number;
+  redLineBlockRespawnCount: number;
 }
 
 export interface CrossingZoneEntry {

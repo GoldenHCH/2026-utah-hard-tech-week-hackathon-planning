@@ -13,8 +13,10 @@ import { RideSimulation } from '../src/integration/ride-simulation';
 import { RobotaxiTrafficLink } from '../src/integration/traffic-link';
 import { buildRoadGraph, roadLocationAtNode } from '../src/integration/world-to-road-graph';
 import { createTrafficSystem } from '../src/simulation/traffic';
-import { buildJunctionGeometry, holdClearance, holdClearanceMetres, holdRearDistance } from '../src/simulation/traffic/junctions';
+import { buildJunctionGeometry } from '../src/simulation/traffic/junctions';
+import type { Movement } from '../src/simulation/traffic/junctions';
 import { buildRoadNetwork, poseWithOffset } from '../src/simulation/traffic/lanes';
+import type { RoadNetwork } from '../src/simulation/traffic/lanes';
 import type { CrossingZone, ExternalVehicle, NpcVehicleState, SignalHeadState, TrafficSystem } from '../src/simulation/traffic';
 import type { Point, WorldData, WorldEdge } from '../src/simulation/types';
 import { World } from '../src/simulation/world';
@@ -119,6 +121,15 @@ const phantomCrossLaneOffsets = [3.5, 7];
 const crossingObstacleCase = { inEdge: 1469, outEdge: 1471, approachMeters: 60, offsetsMeters: [2.5, 3.0, 3.3], anglesDegrees: [60, 90], extraSeconds: 90 };
 const crossingObstacleId = 'stalled-crossing-car';
 const laneMismatchObstacle = { inEdge: 1154, outEdge: 650, approachMeters: 60, intoExitMeters: 4, extraSeconds: 90 };
+const stopLineClearance = {
+  marginMeters: 0.3,
+  toleranceMeters: 0.02,
+  cycleSampleSeconds: 80,
+  trafficVehicleCount: 140,
+  trafficSeconds: 600,
+  exceptionEdgeIds: [861, 1025, 1169, 1280, 1290, 1319, 1341, 1344, 1347, 1350, 1486, 1500, 1507],
+};
+const redLineBlock = { approachEdge: 83, caughtEdge: 861, caughtLane: 0, caughtExitEdge: 865, exitEdge: 87, approachMeters: 60, limitSeconds: 1200, maxStopSeconds: 150, respawnSeconds: 20 };
 const sweptObstacle = {
   approachMeters: 25,
   horizonMeters: 90,
@@ -1448,39 +1459,222 @@ function checkYieldRelease(world: World): void {
   );
 }
 
-function checkStopLineSetbacks(world: World): void {
-  const network = buildRoadNetwork(world);
-  const geometry = buildJunctionGeometry(network);
-  const worse: string[] = [];
-  const compromises: string[] = [];
-  let setBack = 0;
+function sweepBoxes(movement: Movement): IBox[] {
+  const boxes: IBox[] = [];
+  const count = movement.sweepX.length;
 
-  for (const edge of network.edges) {
-    const setback = geometry.holdSetback[edge.index] ?? 0;
+  for (let index = 0; index < count; index += 1) {
+    const before = Math.max(0, index - 1);
+    const after = Math.min(count - 1, index + 1);
+    const heading = Math.atan2((movement.sweepY[after] ?? 0) - (movement.sweepY[before] ?? 0), (movement.sweepX[after] ?? 0) - (movement.sweepX[before] ?? 0));
+    boxes.push({ x: movement.sweepX[index] ?? 0, y: movement.sweepY[index] ?? 0, heading, halfLength: halfLengthMeters, halfWidth: halfWidthMeters });
+  }
 
-    if (setback <= 0 && !geometry.junction[edge.toIndex]) {
+  return boxes;
+}
+
+function waitingBodies(world: World, network: RoadNetwork, edgeId: number, line: number): IBox[] {
+  const edge = network.edges[network.edgeIndexById.get(edgeId) ?? -1];
+  const worldEdge = world.edgeById(edgeId);
+  const bodies: IBox[] = [];
+
+  for (const offset of edge?.laneOffsets ?? []) {
+    for (const [rear, centreAhead] of [
+      [Math.max(0.2, line - npcFrontMeters), npcCentreAheadMeters],
+      [Math.max(0.2, line - defaultTrafficGovernorParameters.stopMarginMeters - robotaxiFrontMeters), robotaxiCentreAheadMeters],
+    ] as const) {
+      const pose = poseAlong(worldEdge, rear, offset);
+      bodies.push(bodyBox(pose.x, pose.y, pose.heading, centreAhead));
+    }
+  }
+
+  return bodies;
+}
+
+function closestSweptGap(bodies: readonly IBox[], movements: readonly Movement[]): { gap: number; movement: Movement | null } {
+  let gap = Number.POSITIVE_INFINITY;
+  let closest: Movement | null = null;
+
+  for (const movement of movements) {
+    if (bodies.every((body) => body.x < movement.minX - 6 || body.x > movement.maxX + 6 || body.y < movement.minY - 6 || body.y > movement.maxY + 6)) {
       continue;
     }
 
-    const line = edge.length - (geometry.endZone[edge.index] ?? 0);
-    const unset = holdClearance(geometry, edge, holdRearDistance(line));
-    const held = holdClearance(geometry, edge, holdRearDistance(line - setback));
+    for (const box of sweepBoxes(movement)) {
+      for (const body of bodies) {
+        const separation = boxSeparation(body, box);
 
-    if (setback > 0) {
-      setBack += 1;
+        if (separation < gap) {
+          gap = separation;
+          closest = movement;
+        }
+      }
+    }
+  }
+
+  return { gap, movement: closest };
+}
+
+function phaseTimeline(world: World): Map<number, SignalHeadState['phase'][]> {
+  const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
+  const timeline = new Map<number, SignalHeadState['phase'][]>();
+
+  for (let second = 0; second < stopLineClearance.cycleSampleSeconds; second += 1) {
+    for (const head of traffic.signals()) {
+      if (head.kind === 'signal') {
+        timeline.set(head.approachEdgeId, [...(timeline.get(head.approachEdgeId) ?? []), head.phase]);
+      }
     }
 
-    if (held.upstream < Math.min(holdClearanceMetres, unset.upstream) - 1e-6 || Math.min(held.downstream, held.upstream) < Math.min(unset.downstream, unset.upstream) - 1e-6) {
-      worse.push(`edge ${edge.id} (${setback.toFixed(2)} m: downstream ${unset.downstream.toFixed(2)} -> ${held.downstream.toFixed(2)}, upstream ${unset.upstream.toFixed(2)} -> ${held.upstream.toFixed(2)})`);
-    } else if (unset.downstream < holdClearanceMetres && held.downstream < holdClearanceMetres) {
-      compromises.push(`${edge.id}`);
+    traffic.step(1, []);
+  }
+
+  return timeline;
+}
+
+function stopLineExceptions(world: World): { checked: number; violations: Map<number, string>; worse: string[] } {
+  const network = buildRoadNetwork(world);
+  const geometry = buildJunctionGeometry(network);
+  const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
+  const lines = stopLinesFrom(world, traffic.signals());
+  const timeline = phaseTimeline(world);
+  const violations = new Map<number, string>();
+  const worse: string[] = [];
+  let checked = 0;
+
+  for (const [edgeId, stop] of lines) {
+    const edge = network.edges[network.edgeIndexById.get(edgeId) ?? -1];
+    const ours = timeline.get(edgeId);
+
+    if (!edge || stop.kind !== 'signal' || !ours) {
+      continue;
+    }
+
+    checked += 1;
+    const canRun = geometry.movements.filter((movement) => {
+      const theirs = timeline.get(network.edges[movement.fromEdge]?.id ?? -1);
+
+      return (
+        movement.nodeIndex === edge.toIndex &&
+        movement.fromEdge !== edge.index &&
+        movement.toEdge !== edge.oppositeIndex &&
+        movement.allowed &&
+        !movement.reversing &&
+        movement.span > 0 &&
+        (!theirs || theirs.some((phase, second) => phase === 'green' && ours[second] === 'red'))
+      );
+    });
+    const held = closestSweptGap(waitingBodies(world, network, edgeId, stop.line), canRun);
+
+    if (held.gap < stopLineClearance.marginMeters) {
+      const crossing = held.movement ? network.edges[held.movement.fromEdge]?.id : undefined;
+      violations.set(edgeId, `${edgeId} (${held.gap.toFixed(2)} m to ${crossing ?? '?'}, line ${stop.line.toFixed(1)} m of ${edge.length.toFixed(1)} m)`);
+    }
+
+    const upstreamMovements = geometry.movements.filter(
+      (movement) => movement.nodeIndex === edge.fromIndex && movement.toEdge !== edge.index && movement.fromEdge !== edge.oppositeIndex && !movement.reversing && movement.span > 0,
+    );
+    const unsetLine = edge.length - (geometry.endZone[edge.index] ?? 0);
+    const unsetUpstream = closestSweptGap(waitingBodies(world, network, edgeId, unsetLine).filter((_, index) => index % 2 === 0), upstreamMovements).gap;
+    const heldUpstream = closestSweptGap(waitingBodies(world, network, edgeId, stop.line).filter((_, index) => index % 2 === 0), upstreamMovements).gap;
+
+    if (heldUpstream < Math.min(stopLineClearance.marginMeters, unsetUpstream) - stopLineClearance.toleranceMeters) {
+      worse.push(`${edgeId} (upstream ${unsetUpstream.toFixed(2)} -> ${heldUpstream.toFixed(2)} m)`);
+    }
+  }
+
+  return { checked, violations, worse };
+}
+
+function checkStopLineClearance(world: World): readonly number[] {
+  const { checked, violations, worse } = stopLineExceptions(world);
+  const unexpected = [...violations.keys()].filter((edgeId) => !stopLineClearance.exceptionEdgeIds.includes(edgeId));
+  const stale = stopLineClearance.exceptionEdgeIds.filter((edgeId) => !violations.has(edgeId));
+  record(
+    'a car waiting at a signal line is clear of every movement that can run while it waits',
+    checked > 0 && unexpected.length === 0 && stale.length === 0 && worse.length === 0,
+    `${checked} signalised approaches, NPC (front at the line) and robotaxi (front ${defaultTrafficGovernorParameters.stopMarginMeters} m short) bodies in every lane against the swept bodies of the other approaches' movements that are green while this one is red, margin ${stopLineClearance.marginMeters} m; ${stopLineClearance.exceptionEdgeIds.length} listed exceptions on short links where the line cannot move back far enough: ${[...violations.values()].join(', ') || 'none'}; unexpected ${unexpected.join(', ') || 'none'}; stale exceptions ${stale.join(', ') || 'none'}; setbacks that cut upstream clearance ${worse.join(', ') || 'none'}`,
+  );
+
+  return [...violations.keys()];
+}
+
+function checkExceptionWaits(world: World, exceptions: readonly number[]): void {
+  const traffic = createTrafficSystem(world, { seed: trafficSeed, vehicleCount: stopLineClearance.trafficVehicleCount });
+  const lines = stopLinesFrom(world, traffic.signals());
+  const phaseOf = (edgeId: number): SignalHeadState['phase'] | undefined => traffic.signals().find((head) => head.approachEdgeId === edgeId)?.phase;
+  const waits = new Map<number, number>();
+
+  for (let elapsed = 0; elapsed < stopLineClearance.trafficSeconds; elapsed += 0.1) {
+    traffic.step(0.1, []);
+
+    for (const npc of traffic.vehicles()) {
+      const line = lines.get(npc.edgeId);
+
+      if (!exceptions.includes(npc.edgeId) || !line || npc.speed >= realStopSpeedMps || npc.distanceAlongEdge < line.line - npcFrontMeters - 1.5 || phaseOf(npc.edgeId) === 'green') {
+        continue;
+      }
+
+      waits.set(npc.edgeId, (waits.get(npc.edgeId) ?? 0) + 0.1);
+    }
+  }
+
+  const total = [...waits.values()].reduce((sum, seconds) => sum + seconds, 0);
+  record(
+    'NPCs wait before a short link, not at its line inside the cross movement',
+    exceptions.length > 0 && total < 0.5,
+    `${stopLineClearance.trafficVehicleCount} NPCs for ${stopLineClearance.trafficSeconds} s: ${total.toFixed(1)} NPC-seconds stopped at an exception line while it was not green${waits.size > 0 ? ` (${[...waits].map(([edgeId, seconds]) => `${edgeId}: ${seconds.toFixed(0)} s`).join(', ')})` : ''}`,
+  );
+}
+
+function checkRedLineBackstop(world: World): void {
+  const simulation = createSimulation(world, null, 1);
+  const traffic = simulation.getTraffic();
+  const approach = world.edgeById(redLineBlock.approachEdge);
+  const lines = traffic ? stopLinesFrom(world, traffic.signals()) : new Map<number, IStopLine>();
+  const line = lines.get(redLineBlock.caughtEdge);
+  const decision = simulation.requestRide(
+    { edgeId: String(redLineBlock.approachEdge), distanceAlongEdgeMeters: approach.length - redLineBlock.approachMeters },
+    { edgeId: String(redLineBlock.exitEdge), distanceAlongEdgeMeters: 10 },
+  );
+  const phaseOf = (edgeId: number): SignalHeadState['phase'] | undefined => traffic?.signals().find((head) => head.approachEdgeId === edgeId)?.phase;
+  const stepLimit = Math.round(redLineBlock.limitSeconds / physicsStepSeconds);
+  let steps = 0;
+  let wasRed = false;
+  let placed = 0;
+  let stoppedSince: number | null = null;
+  let longest = 0;
+
+  while (traffic && line && decision.accepted && simulation.getSnapshot().state !== 'TRIP_COMPLETED' && steps < stepLimit) {
+    const red = phaseOf(redLineBlock.caughtEdge) === 'red';
+
+    if (red && !wasRed && simulation.getSnapshot().state === 'DRIVING_TO_DESTINATION' && traffic.placeVehicle(0, redLineBlock.caughtEdge, line.line - npcFrontMeters, redLineBlock.caughtExitEdge, redLineBlock.caughtLane)) {
+      placed += 1;
+    }
+
+    wasRed = red;
+    simulation.advance(advancePerStepSeconds);
+    steps += 1;
+    const snapshot = simulation.getSnapshot();
+
+    if (snapshot.state !== 'DRIVING_TO_DESTINATION') {
+      continue;
+    }
+
+    const now = steps * physicsStepSeconds;
+
+    if (snapshot.car.speed < realStopSpeedMps) {
+      stoppedSince ??= now;
+      longest = Math.max(longest, now - stoppedSince);
+    } else {
+      stoppedSince = null;
     }
   }
 
   record(
-    'stop-line setbacks never trade clearance at the upstream junction',
-    worse.length === 0 && setBack > 0,
-    `${setBack} approaches set back; ${worse.length === 0 ? 'none' : worse.join('; ')} lose upstream or minimum clearance; approaches still under ${holdClearanceMetres} m downstream (stop line too close to the edge start, or the upstream junction already tighter): ${compromises.join(', ') || 'none'}`,
+    `a car caught at a short link's red line every cycle never starves the robotaxi for ${redLineBlock.maxStopSeconds} s`,
+    placed > 0 && simulation.getSnapshot().state === 'TRIP_COMPLETED' && longest < redLineBlock.maxStopSeconds,
+    `robotaxi ${redLineBlock.approachEdge}->${redLineBlock.exitEdge} across Main Street at node ${approach.to}/${world.edgeById(redLineBlock.caughtEdge).to}, an NPC put at edge ${redLineBlock.caughtEdge}'s line in lane ${redLineBlock.caughtLane} each time it turns red (${placed} placed): longest stop ${longest.toFixed(1)} s, ${traffic?.metrics().redLineBlockRespawnCount ?? 0} blockers respawned after ${redLineBlock.respawnSeconds} s, state ${simulation.getSnapshot().state}`,
   );
 }
 
@@ -1723,15 +1917,27 @@ function runMutualWaitCase(world: World): IRunStats {
   const decision = simulation.requestRide(simulation.getSnapshot().home, roadLocationAtNode(world, world.landmark('venue').nodeId, 8));
   const stepLimit = Math.round(rideTimeLimitSeconds / physicsStepSeconds);
 
+  let stoppedSince: number | null = null;
+  let longestStop = 0;
+
   while (decision.accepted && simulation.getSnapshot().state !== 'PARKED_AT_OWNER' && monitor.getStats().steps < stepLimit) {
     monitor.step();
+    const snapshot = simulation.getSnapshot();
+    const now = snapshot.window.nowSeconds;
+
+    if (snapshot.isDriving && snapshot.car.speed < realStopSpeedMps) {
+      stoppedSince ??= now;
+      longestStop = Math.max(longestStop, now - stoppedSince);
+    } else {
+      stoppedSince = null;
+    }
   }
 
   const stats = monitor.getStats();
   record(
-    `${label}: no hold of ${mutualWaitCase.maxStopSeconds} s or more`,
-    simulation.getSnapshot().state === 'PARKED_AT_OWNER' && stats.longestHoldSeconds < mutualWaitCase.maxStopSeconds,
-    `seed ${mutualWaitCase.seed}, home to venue after ${mutualWaitCase.idleSeconds} s idle (was a 122 s yield for an NPC waiting on the robotaxi in the box before edge 1319): longest hold ${stats.longestHoldSeconds.toFixed(1)} s (${stats.longestHoldCause}), state ${simulation.getSnapshot().state}`,
+    `${label}: no stop of ${mutualWaitCase.maxStopSeconds} s or more`,
+    simulation.getSnapshot().state === 'PARKED_AT_OWNER' && longestStop < mutualWaitCase.maxStopSeconds,
+    `seed ${mutualWaitCase.seed}, home to venue after ${mutualWaitCase.idleSeconds} s idle (was a 122 s yield for an NPC waiting on the robotaxi in the box before edge 1319): longest continuous stop under ${realStopSpeedMps} m/s ${longestStop.toFixed(1)} s; longest governed stretch, including following a moving lead, ${stats.longestHoldSeconds.toFixed(1)} s (${stats.longestHoldCause}); state ${simulation.getSnapshot().state}`,
   );
 
   return stats;
@@ -1759,7 +1965,8 @@ function main(): void {
   checkCrossingObstacles(world);
   checkSweptObstacles(world);
   checkLaneMismatchObstacle(world);
-  checkStopLineSetbacks(world);
+  checkExceptionWaits(world, checkStopLineClearance(world));
+  checkRedLineBackstop(world);
   checkWrongWayPlacement(world);
   checkDeadlockRespawn(world);
   checkYieldRelease(world);

@@ -101,6 +101,8 @@ interface Gate {
   lane: number;
   move: number;
   holdDist: number;
+  lineDist: number;
+  entry: boolean;
   kind: ApproachKind;
   level: number;
   high: boolean;
@@ -179,6 +181,13 @@ const narrowRoadMetres = 4;
 const externalDeadlockSeconds = 20;
 const leadMemorySeconds = 0.5;
 const signalScanSeconds = 0.25;
+const entryHoldGapMetres = 0.3;
+const crossingHeadingRadians = Math.PI / 4;
+const entryCreepSpeedMps = 2;
+const entrySlackSeconds = 2;
+const entryScanLimitSeconds = 20;
+const redLineBlockSeconds = 20;
+const atLineMetres = 1.5;
 const routePathCapacity = 1024;
 const routePathStepMetres = 0.5;
 const obstacleReachSlackMetres = 12;
@@ -216,6 +225,8 @@ export class TrafficSystem {
   private _emergencyBrakeCount = 0;
   private _externalDeadlockRespawnCount = 0;
   private _narrowRoadHoldCount = 0;
+  private _redLineBlockRespawnCount = 0;
+  private _redLineBlockSeconds: number[] = [];
   private _narrowHeld: boolean[] = [];
   private _externals: TrackedExternal[] = [];
   private readonly _externalById = new Map<string, TrackedExternal>();
@@ -412,7 +423,7 @@ export class TrafficSystem {
     return movement?.turn === 'left' || movement?.turn === 'u-turn';
   }
 
-  public placeVehicle(vehicleIndex: number, edgeId: number, distanceAlongEdge: number, nextEdgeId: number): boolean {
+  public placeVehicle(vehicleIndex: number, edgeId: number, distanceAlongEdge: number, nextEdgeId: number, onlyLane?: number): boolean {
     const npc = this._npcs[vehicleIndex];
     const edge = this._edgeById(edgeId);
     const next = this._edgeById(nextEdgeId);
@@ -422,6 +433,10 @@ export class TrafficSystem {
     }
 
     for (let laneIndex = edge.laneOffsets.length - 1; laneIndex >= 0; laneIndex -= 1) {
+      if (onlyLane !== undefined && laneIndex !== onlyLane) {
+        continue;
+      }
+
       const move = this._junctions.movements[findMovement(this._junctions, edge.index, laneIndex, next.index)];
       const slot: SpawnSlot = { edgeIndex: edge.index, distance: distanceAlongEdge, laneIndex };
 
@@ -429,7 +444,7 @@ export class TrafficSystem {
         continue;
       }
 
-      if (!this._slotIsClear(slot, npc.id)) {
+      if (!this._slotIsClear(slot, npc.id, onlyLane !== undefined)) {
         return false;
       }
 
@@ -507,6 +522,7 @@ export class TrafficSystem {
     this._emergencyBrakeCount = 0;
     this._externalDeadlockRespawnCount = 0;
     this._narrowRoadHoldCount = 0;
+    this._redLineBlockRespawnCount = 0;
     this._narrowHeld = [];
 
     for (const track of this._externals) {
@@ -533,6 +549,7 @@ export class TrafficSystem {
       emergencyBrakeCount: this._emergencyBrakeCount,
       externalDeadlockRespawnCount: this._externalDeadlockRespawnCount,
       narrowRoadHoldCount: this._narrowRoadHoldCount,
+      redLineBlockRespawnCount: this._redLineBlockRespawnCount,
     };
   }
 
@@ -549,6 +566,7 @@ export class TrafficSystem {
     this._gates = this._npcs.map(() => null);
     this._waitingOnExternal = this._npcs.map(() => false);
     this._externalDeadlockSeconds = this._npcs.map(() => 0);
+    this._redLineBlockSeconds = this._npcs.map(() => 0);
     this._gateBlockedByExternal = this._npcs.map(() => false);
     this._writePoses();
     this._rebuildBuckets();
@@ -709,12 +727,17 @@ export class TrafficSystem {
         return null;
       }
 
+      const lineDist = segment.base + control.rearStopLimit;
+      const entry = segment.base > 0.02 && this._entryHoldApplies(segment.edge);
+
       return {
         node: nodeIndex,
         edge: segment.edge,
         lane: segment.lane,
         move: move.id,
-        holdDist: segment.base + control.rearStopLimit,
+        holdDist: entry ? segment.base - frontReachMetres - entryHoldGapMetres : lineDist,
+        lineDist,
+        entry,
         kind: control.kind,
         level: levelOf(control.kind),
         high: move.turn === 'straight' || move.turn === 'right',
@@ -1056,6 +1079,58 @@ export class TrafficSystem {
     return Number.POSITIVE_INFINITY;
   }
 
+  private _entryHoldApplies(edgeIndex: number): boolean {
+    const edge = this._network.edges[edgeIndex];
+
+    return (
+      edge !== undefined &&
+      this._junctions.waitOverlap[edgeIndex] === true &&
+      this._signals.controls[edgeIndex]?.kind === 'signals' &&
+      !this._junctions.reserve[edge.fromIndex]
+    );
+  }
+
+  private _entryOpen(edgeIndex: number, lineDistance: number, speed: number): boolean {
+    const need = Math.max(0, lineDistance) / Math.max(speed, entryCreepSpeedMps) + entrySlackSeconds;
+
+    return this._greenRemaining(edgeIndex, Math.min(need, entryScanLimitSeconds)) >= Math.min(need, entryScanLimitSeconds);
+  }
+
+  private _greenRemaining(edgeIndex: number, limit: number): number {
+    const control = this._signals.controls[edgeIndex];
+    const edge = this._network.edges[edgeIndex];
+    const intersection = edge ? this._signals.intersections[edge.toIndex] : undefined;
+    const clock = intersection ? this._signals.clocks[intersection.clockIndex] : undefined;
+
+    if (!control || !clock) {
+      return 0;
+    }
+
+    for (let ahead = 0; ahead <= limit; ahead += signalScanSeconds) {
+      if (phaseAt(clock, control.phaseGroup, this._time + ahead) !== 'green') {
+        return ahead;
+      }
+    }
+
+    return limit;
+  }
+
+  private _blocksStoppedExternal(index: number, npc: NpcVehicle): boolean {
+    const gate = this._gates[index];
+
+    if (npc.speed >= stoppedSpeedMps || !gate || gate.kind !== 'signals' || gate.entry || Math.abs(gate.lineDist) > atLineMetres || this._signalPhase(gate.edge) === 'green') {
+      return false;
+    }
+
+    return this._externals.some(
+      (external) =>
+        external.leadNpc === index &&
+        this._time - external.leadNpcTime <= leadMemorySeconds &&
+        external.speed < stoppedSpeedMps &&
+        Math.abs(wrapAngle(external.heading - npc.heading)) > crossingHeadingRadians,
+    );
+  }
+
   private _permitted(index: number, npc: NpcVehicle, gate: Gate): boolean {
     if (gate.holdDist < -0.05) {
       return true;
@@ -1077,6 +1152,10 @@ export class TrafficSystem {
       return false;
     }
 
+    if (gate.entry && !this._entryOpen(gate.edge, gate.lineDist, npc.speed)) {
+      return false;
+    }
+
     const move = this._junctions.movements[gate.move];
 
     if (!move) {
@@ -1095,10 +1174,10 @@ export class TrafficSystem {
       return false;
     }
 
-    return this._chainClear(move);
+    return this._chainClear(move, Math.max(0, gate.lineDist) + move.span, npc.speed);
   }
 
-  private _chainClear(move: Movement): boolean {
+  private _chainClear(move: Movement, distanceToExit: number, speed: number): boolean {
     const exit = this._network.edges[move.toEdge];
 
     if (!exit || !this._junctions.reserve[exit.toIndex]) {
@@ -1113,6 +1192,10 @@ export class TrafficSystem {
     }
 
     if (control.kind === 'signals' && this._signalPhase(exit.index) !== 'green') {
+      return false;
+    }
+
+    if (control.kind === 'signals' && this._junctions.waitOverlap[exit.index] === true && !this._entryOpen(exit.index, distanceToExit + control.rearStopLimit - move.toZone, speed)) {
       return false;
     }
 
@@ -1165,6 +1248,7 @@ export class TrafficSystem {
         !theirs ||
         theirs.node !== nodeIndex ||
         theirs.holdDist > 15 ||
+        theirs.entry ||
         other.claimMove === theirs.move ||
         (theirs.edge === move.fromEdge && theirs.lane === move.fromLane)
       ) {
@@ -1523,18 +1607,18 @@ export class TrafficSystem {
 
     const leader = this._leaderAlong(npc, segments);
     const obstacle = this._corridor(index, npc, segments, candidates);
+    const narrowHold = this._externalOnNarrowRoadAhead(npc, segments);
+    const narrowHolding = Number.isFinite(narrowHold);
     this._waitingOnExternal[index] =
       (leader !== null && leader.external && leader.distance < waitingOnExternalMetres) ||
       (obstacle !== null && obstacle.external && obstacle.distance < waitingOnExternalMetres) ||
-      (Number.isFinite(hold) && this._gateBlockedByExternal[index] === true);
+      (Number.isFinite(hold) && this._gateBlockedByExternal[index] === true) ||
+      (narrowHolding && narrowHold <= hold + 0.05);
 
     if (leader) {
       acceleration = Math.min(acceleration, idmAcceleration(speed, desired, leader.distance - vehicleLengthMetres, leader.speed));
       cap = Math.min(cap, leader.distance - minimumRearAxleGapMetres);
     }
-
-    const narrowHold = this._externalOnNarrowRoadAhead(npc, segments);
-    const narrowHolding = Number.isFinite(narrowHold);
 
     if (narrowHolding && this._narrowHeld[index] !== true) {
       this._narrowRoadHoldCount += 1;
@@ -1844,15 +1928,20 @@ export class TrafficSystem {
       npc.stuckTime = npc.speed < stoppedSpeedMps ? npc.stuckTime + dt : 0;
       const deadlocked = this._mutualWaitWithExternal(index, npc);
       this._externalDeadlockSeconds[index] = deadlocked ? (this._externalDeadlockSeconds[index] ?? 0) + dt : 0;
+      this._redLineBlockSeconds[index] = this._blocksStoppedExternal(index, npc) ? (this._redLineBlockSeconds[index] ?? 0) + dt : 0;
+      const blockedTooLong = (this._redLineBlockSeconds[index] ?? 0) >= redLineBlockSeconds;
 
-      if (npc.stuckTime >= stuckTimeoutSeconds || (this._externalDeadlockSeconds[index] ?? 0) >= externalDeadlockSeconds) {
+      if (npc.stuckTime >= stuckTimeoutSeconds || (this._externalDeadlockSeconds[index] ?? 0) >= externalDeadlockSeconds || blockedTooLong) {
         this._stuckRespawnCount += 1;
 
-        if (npc.stuckTime < stuckTimeoutSeconds) {
+        if (blockedTooLong) {
+          this._redLineBlockRespawnCount += 1;
+        } else if (npc.stuckTime < stuckTimeoutSeconds) {
           this._externalDeadlockRespawnCount += 1;
         }
 
         this._externalDeadlockSeconds[index] = 0;
+        this._redLineBlockSeconds[index] = 0;
         this._respawn(npc);
       }
     }
@@ -1897,7 +1986,7 @@ export class TrafficSystem {
     this._writePose(npc);
   }
 
-  private _slotIsClear(slot: SpawnSlot, ignoreId: number): boolean {
+  private _slotIsClear(slot: SpawnSlot, ignoreId: number, besideExternals = false): boolean {
     const edge = this._network.edges[slot.edgeIndex];
     const pose = edge ? poseOnLane(edge, slot.distance, slot.laneIndex) : undefined;
 
@@ -1915,7 +2004,20 @@ export class TrafficSystem {
       }
     }
 
-    return this._farFromExternals(slot);
+    return besideExternals ? this._clearOfExternalBodies(pose) : this._farFromExternals(slot);
+  }
+
+  private _clearOfExternalBodies(pose: LanePoint | undefined): boolean {
+    if (!pose) {
+      return false;
+    }
+
+    const cx = pose.x + Math.cos(pose.heading) * centreOffsetMetres;
+    const cy = pose.y + Math.sin(pose.heading) * centreOffsetMetres;
+
+    return this._externals.every(
+      (external) => boxGap(external.cx, external.cy, external.heading, external.length / 2, external.width / 2, cx, cy, pose.heading, bodyHalfLengthMetres, bodyHalfWidthMetres) > 0,
+    );
   }
 
   private _farFromExternals(slot: SpawnSlot): boolean {
@@ -2243,6 +2345,13 @@ export class TrafficSystem {
     const nodeIndex = edge.toIndex;
     let reason: StopReason | null = null;
 
+    if (travelled > 0.02 && this._entryHoldApplies(edge.index) && !this._entryOpen(edge.index, along, matched?.speed ?? 0)) {
+      result.stopReason = this._signalPhase(edge.index) === 'red' ? 'red' : 'yellow';
+      result.stopLineDistance = Math.max(0, travelled);
+
+      return;
+    }
+
     if (control.kind === 'signals') {
       const phase = this._signalPhase(edge.index);
 
@@ -2368,7 +2477,7 @@ export class TrafficSystem {
           const endOnExit = routeIndex + 1 === route.length - 1 ? routeEnd : undefined;
           const oncoming = this._oncomingOnNarrowRoad(exit);
           const leadBlocks = this._leadBlocksExit(result.leadVehicle, holdAlong, exitStart, exit, endOnExit) || oncoming;
-          const reason: BoxHoldReason | null = !this._exitChainClear(exit, endOnExit) ? 'red' : leadBlocks ? 'lead' : null;
+          const reason: BoxHoldReason | null = !this._exitChainClear(exit, endOnExit, exitStart, speed) ? 'red' : leadBlocks ? 'lead' : null;
 
           if (reason && canStop) {
             result.boxHoldDistance = Math.max(0, lineAlong);
@@ -2445,7 +2554,7 @@ export class TrafficSystem {
     return lead.distance - exitStart < need;
   }
 
-  private _exitChainClear(exit: EdgeGeometry, endOnExit: number | undefined): boolean {
+  private _exitChainClear(exit: EdgeGeometry, endOnExit: number | undefined, exitStart: number, speed: number): boolean {
     const control = this._signals.controls[exit.index];
     const startZone = this._junctions.startZone[exit.index] ?? 0;
 
@@ -2453,7 +2562,15 @@ export class TrafficSystem {
       return true;
     }
 
-    return control.kind !== 'signals' || this._signalPhase(exit.index) === 'green';
+    if (control.kind !== 'signals') {
+      return true;
+    }
+
+    if (this._junctions.waitOverlap[exit.index] === true) {
+      return this._entryOpen(exit.index, exitStart + control.rearStopLimit, speed);
+    }
+
+    return this._signalPhase(exit.index) === 'green';
   }
 
   private _waitingOnUs(index: number, ours: Movement): boolean {
