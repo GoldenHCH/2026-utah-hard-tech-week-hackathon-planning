@@ -36,6 +36,7 @@ export class RobotaxiTrafficLink {
   private routeSource: readonly string[] | null = null;
   private routeEdgeIds: number[] = [];
   private plannedLanes: PlannedLaneSample[][] = [];
+  private routeEndDistance: number | null = null;
   private planSource: readonly IEdgeLanePlan[] | null = null;
   private routeIndex = 0;
   private lastResult: LookAheadResult | null = null;
@@ -96,6 +97,7 @@ export class RobotaxiTrafficLink {
       laneOffsetMeters: placement.laneOffsetMeters,
       horizonMeters: lookAheadHorizonMeters,
       ...(projection && this.plannedLanes.length === this.routeEdgeIds.length ? { plannedLanes: this.plannedLanes } : {}),
+      ...(projection && this.routeEndDistance !== null ? { routeEndDistance: this.routeEndDistance } : {}),
     });
     this.lastResult = result;
 
@@ -116,6 +118,7 @@ export class RobotaxiTrafficLink {
     this.planSource = lanePlans;
     const matches = lanePlans !== null && lanePlans.length === this.routeEdgeIds.length && lanePlans.every((plan, index) => Number(plan.edgeId) === this.routeEdgeIds[index]);
     this.plannedLanes = matches ? lanePlans.map(sampleLanePlan) : [];
+    this.routeEndDistance = matches ? (lanePlans[lanePlans.length - 1]?.toDistanceMeters ?? null) : null;
   }
 
   public project(vehicle: IVehicleState, route: readonly string[]): IRouteProjection | null {

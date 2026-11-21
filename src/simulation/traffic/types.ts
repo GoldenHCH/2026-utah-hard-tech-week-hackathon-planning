@@ -71,6 +71,7 @@ export interface LookAheadQuery {
   laneOffsetMeters: number;
   horizonMeters: number;
   plannedLanes?: readonly (readonly PlannedLaneSample[])[];
+  routeEndDistance?: number;
 }
 
 export interface PlannedLaneSample {

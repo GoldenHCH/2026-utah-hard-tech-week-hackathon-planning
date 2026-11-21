@@ -355,7 +355,9 @@ export class TrafficSystem {
 
     const entry = this._entryMovement(query, originEdge.index, originLane);
     result.leadVehicle = this._leadOnRoute(route, lanes, offsets, planned, entry, query.distanceAlongEdge, horizon, origin, matched);
-    this._boxHold(result, route, query.distanceAlongEdge, horizon, matched?.speed ?? 0);
+    const routeStart = query.edgeIds.indexOf(query.edgeId);
+    const routeEnd = routeStart >= 0 && routeStart + route.length === query.edgeIds.length ? query.routeEndDistance : undefined;
+    this._boxHold(result, route, query.distanceAlongEdge, horizon, matched?.speed ?? 0, routeEnd);
 
     return result;
   }
@@ -2197,7 +2199,14 @@ export class TrafficSystem {
     return false;
   }
 
-  private _boxHold(result: LookAheadResult, route: readonly number[], startDistance: number, horizon: number, speed: number): void {
+  private _boxHold(
+    result: LookAheadResult,
+    route: readonly number[],
+    startDistance: number,
+    horizon: number,
+    speed: number,
+    routeEnd: number | undefined,
+  ): void {
     let travelled = 0;
 
     for (let routeIndex = 0; routeIndex < route.length; routeIndex += 1) {
@@ -2218,8 +2227,9 @@ export class TrafficSystem {
         if (holdAlong >= -0.25) {
           const exitStart = travelled + edge.length - fromDistance;
           const canStop = holdAlong <= 0.05 || (speed * speed) / (2 * holdAlong) <= releaseDecel;
-          const leadBlocks = this._leadBlocksExit(result.leadVehicle, holdAlong, exitStart, exit) || this._oncomingOnNarrowRoad(exit);
-          const reason: BoxHoldReason | null = !this._exitChainClear(exit) ? 'red' : leadBlocks ? 'lead' : null;
+          const endOnExit = routeIndex + 1 === route.length - 1 ? routeEnd : undefined;
+          const leadBlocks = this._leadBlocksExit(result.leadVehicle, holdAlong, exitStart, exit, endOnExit) || this._oncomingOnNarrowRoad(exit);
+          const reason: BoxHoldReason | null = !this._exitChainClear(exit, endOnExit) ? 'red' : leadBlocks ? 'lead' : null;
 
           if (reason && canStop) {
             result.boxHoldDistance = Math.max(0, lineAlong);
@@ -2268,21 +2278,22 @@ export class TrafficSystem {
     return Number.POSITIVE_INFINITY;
   }
 
-  private _leadBlocksExit(lead: LookAheadResult['leadVehicle'], holdAlong: number, exitStart: number, exit: EdgeGeometry): boolean {
+  private _leadBlocksExit(lead: LookAheadResult['leadVehicle'], holdAlong: number, exitStart: number, exit: EdgeGeometry, endOnExit: number | undefined): boolean {
     if (!lead || lead.speed > exitRoomSpeedMps || lead.distance <= holdAlong + 0.5) {
       return false;
     }
 
-    const need = (this._junctions.startZone[exit.index] ?? 0) + exitClearMetres + vehicleLengthMetres + 1;
+    const exitRoom = (this._junctions.startZone[exit.index] ?? 0) + exitClearMetres + vehicleLengthMetres + 1;
+    const need = endOnExit === undefined ? exitRoom : Math.min(exitRoom, endOnExit + vehicleLengthMetres + 1);
 
     return lead.distance - exitStart < need;
   }
 
-  private _exitChainClear(exit: EdgeGeometry): boolean {
+  private _exitChainClear(exit: EdgeGeometry, endOnExit: number | undefined): boolean {
     const control = this._signals.controls[exit.index];
     const startZone = this._junctions.startZone[exit.index] ?? 0;
 
-    if (!control || !this._junctions.reserve[exit.toIndex] || control.rearStopLimit >= startZone + exitClearMetres) {
+    if (!control || !this._junctions.reserve[exit.toIndex] || control.rearStopLimit >= startZone + exitClearMetres || (endOnExit !== undefined && endOnExit < control.rearStopLimit)) {
       return true;
     }
 
