@@ -22,14 +22,22 @@ const cycleSeconds = 75;
 const redSeconds = 30;
 const approachControls = new Map<string, ApproachControlKind>([['0', 'stop'], ['1', 'yield'], ['2', 'signals'], ['3', 'none'], ['4', 'signals']]);
 const redUntil = new Map<string, number>([['4', 30], ['2', 60]]);
-const exact: Readonly<ISignalDelayParameters> = { stopLossSeconds: 6, stopSignDelaySeconds: 6, queueAllowanceSeconds: 0, slowdownShare: 0, unforeseenStopSeconds: 0, permissiveTurnSeconds: 0 };
-let permissive = false;
+const exact: Readonly<ISignalDelayParameters> = {
+  stopLossSeconds: 6,
+  stopSignDelaySeconds: 6,
+  queueAllowanceSeconds: 0,
+  slowdownShare: 0,
+  unforeseenStopSeconds: 0,
+  permissiveTurnSeconds: 0,
+  yieldAllowanceSeconds: 0,
+};
+const permissiveEdges = new Set<string>();
 let passed = 0;
 
 const oneShotOracle: ISignalTimingOracle = {
   controlAt: (edgeId) => approachControls.get(edgeId) ?? 'none',
   secondsUntilGreen: (edgeId, atSeconds) => Math.max(0, (redUntil.get(edgeId) ?? 0) - atSeconds),
-  isPermissiveTurn: () => permissive,
+  isPermissiveTurn: (edgeId) => permissiveEdges.has(edgeId),
 };
 
 const cyclingOracle: ISignalTimingOracle = {
@@ -73,7 +81,9 @@ near(delay(['0', '1'], 0, 0, 5), 6, 'passing a stop-controlled approach adds one
 near(delay(['4']), 0, 'a light at the end of the last edge is never reached');
 near(delay(['4', '0'], 0, 0, 5), 29 + 6, 'reaching a red light after 1 s waits the 29 s left of the red plus the 6 s stop loss');
 near(delay(['4', '0'], 40, 0, 5), 0, 'reaching the same light on green adds nothing');
-near(delay(['1', '3', '0'], 0, 0, 5), 0, 'yield and uncontrolled approaches add nothing; traffic decides those');
+near(delay(['1', '3', '0'], 0, 0, 5), 0, 'with no yield allowance, yield and uncontrolled approaches add nothing');
+near(delay(['1', '3', '0'], 0, 0, 5, { ...exact, yieldAllowanceSeconds: 3 }), 3, 'a yield approach carries the yield allowance; an uncontrolled one adds nothing');
+near(delay(['1', '2', '3'], 48, 0, 5, { ...exact, yieldAllowanceSeconds: 3 }), 3 + (60 - (48 + 2 + 3)) + 6, 'the yield allowance delays the arrival at the next light, so it is not also paid as a longer red');
 near(delay(['4', '0', '1', '2', '3'], 0, 0, 5), 29 + 6 + 6 + (60 - (4 + 29 + 6 + 6)) + 6, 'the second light is timed from when the walk leaves the first one and the stop sign');
 near(delay(['0'], 5, 5, 9), 0, 'a trip inside one edge adds nothing');
 near(delay(['0'], 0, 5, 10), 0, 'stopping exactly at the edge end does not pass the line');
@@ -86,9 +96,11 @@ near(delay(['4', '0'], 0, 0, 5, { ...exact, queueAllowanceSeconds: 4 }), 29 + 6 
 near(delay(['4', '0'], 40, 0, 5, { ...exact, unforeseenStopSeconds: 2 }), 2, 'each controlled approach carries the unforeseen-stop margin');
 near(delay(['4', '0'], 40, 0, 5, { ...exact, slowdownShare: 0.1 }), 0.1 * 1.5, 'the slowdown share applies to the whole free-flow time');
 near(delay(['4', '0'], 28.8, 0, 5, { ...exact, slowdownShare: 0.1 }), 0.1 + 6 + 0.1 * 1.5, 'the slowdown share also delays the arrival at each light');
-permissive = true;
+permissiveEdges.add('4');
 near(delay(['4', '0'], 40, 0, 5, { ...exact, permissiveTurnSeconds: 20 }), 20, 'a permissive turn at a light carries its own allowance');
-permissive = false;
+near(delay(['4', '0', '1', '2', '3'], 40, 0, 5, { ...exact, permissiveTurnSeconds: 20 }), 20 + 6, 'the permissive-turn allowance delays the arrival at the next light, which then comes on green');
+permissiveEdges.clear();
+near(delay(['4', '0', '1', '2', '3'], 40, 0, 5, { ...exact, unforeseenStopSeconds: 2 }), 2 + (2 + 6) + 2 + (60 - (40 + 4 + 12)) + 6, 'the unforeseen-stop margin of each approach delays the arrivals after it');
 
 let previousArrival = Number.NEGATIVE_INFINITY;
 let monotone = true;
