@@ -1,7 +1,9 @@
+import { projectOntoPath } from '../autonomy/controller';
 import { laneOffsetAt } from '../autonomy/lanes';
 import type { ITrafficSituation } from '../autonomy/traffic-governor';
-import type { IEdgeLanePlan, IVehicleState } from '../autonomy/types';
-import type { ExternalVehicle, LookAheadResult, PlannedLaneSample, TrafficSystem } from '../simulation/traffic';
+import { defaultVehicleBody } from '../autonomy/types';
+import type { IDrivablePath, IEdgeLanePlan, IVehicleState } from '../autonomy/types';
+import type { DrivenPath, ExternalVehicle, LookAheadResult, PlannedLaneSample, TrafficSystem, VehicleBody } from '../simulation/traffic';
 import type { Point } from '../simulation/types';
 import type { World } from '../simulation/world';
 
@@ -21,8 +23,10 @@ interface IEdgeProjection {
 }
 
 export const robotaxiExternalId = 'robotaxi';
-export const robotaxiLengthMeters = 4.5;
-export const robotaxiWidthMeters = 1.8;
+export const robotaxiLengthMeters = defaultVehicleBody.lengthMeters;
+export const robotaxiWidthMeters = defaultVehicleBody.widthMeters;
+export const robotaxiCentreAheadMeters = defaultVehicleBody.centreAheadMeters;
+const robotaxiBody: VehicleBody = { centreAheadMeters: robotaxiCentreAheadMeters, lengthMeters: robotaxiLengthMeters, widthMeters: robotaxiWidthMeters };
 const lookAheadHorizonMeters = 90;
 const candidateEdgeCount = 4;
 const onEdgeLateralMeters = 8;
@@ -41,6 +45,20 @@ export class RobotaxiTrafficLink {
   private routeIndex = 0;
   private lastResult: LookAheadResult | null = null;
   private lastProjection: IRouteProjection | null = null;
+  private pathSource: IDrivablePath | null = null;
+  private pathCursor = 0;
+  private readonly driven: DrivenPath = {
+    x: 0,
+    y: 0,
+    heading: 0,
+    pointX: new Float64Array(0),
+    pointY: new Float64Array(0),
+    pointHeading: new Float64Array(0),
+    pointDistance: new Float64Array(0),
+    startIndex: 0,
+    endIndex: 0,
+    startDistance: 0,
+  };
 
   public constructor(world: World, traffic: TrafficSystem) {
     this.world = world;
@@ -57,6 +75,7 @@ export class RobotaxiTrafficLink {
       speed: vehicle.speed,
       length: robotaxiLengthMeters,
       width: robotaxiWidthMeters,
+      centreAheadMeters: robotaxiCentreAheadMeters,
     };
 
     if (projection) {
@@ -78,11 +97,17 @@ export class RobotaxiTrafficLink {
     return this.lastProjection;
   }
 
-  public sense(vehicle: IVehicleState, route: readonly string[] | null, lanePlans: readonly IEdgeLanePlan[] | null = null): ITrafficSituation | null {
+  public sense(
+    vehicle: IVehicleState,
+    route: readonly string[] | null,
+    lanePlans: readonly IEdgeLanePlan[] | null = null,
+    path: IDrivablePath | null = null,
+  ): ITrafficSituation | null {
     const projection = route ? this.project(vehicle, route) : null;
     this.updatePlannedOffsets(lanePlans);
     this.lastProjection = projection;
     const placement = projection ?? (route ? this.traffic.locate(vehicle.x, vehicle.y, vehicle.heading) : null);
+    const drivenPath = path ? this.drivenPathFrom(vehicle, path) : null;
 
     if (!placement) {
       this.lastResult = null;
@@ -98,6 +123,8 @@ export class RobotaxiTrafficLink {
       horizonMeters: lookAheadHorizonMeters,
       ...(projection && this.plannedLanes.length === this.routeEdgeIds.length ? { plannedLanes: this.plannedLanes } : {}),
       ...(projection && this.routeEndDistance !== null ? { routeEndDistance: this.routeEndDistance } : {}),
+      ...(drivenPath ? { drivenPath } : {}),
+      body: robotaxiBody,
     });
     this.lastResult = result;
 
@@ -109,6 +136,34 @@ export class RobotaxiTrafficLink {
       boxHold:
         result.boxHoldDistance !== null && result.boxHoldReason !== null ? { distanceMeters: result.boxHoldDistance, cause: result.boxHoldReason } : null,
     };
+  }
+
+  private drivenPathFrom(vehicle: IVehicleState, path: IDrivablePath): DrivenPath | null {
+    const driven = this.driven;
+
+    if (path !== this.pathSource) {
+      this.pathSource = path;
+      this.pathCursor = 0;
+      driven.pointX = Float64Array.from(path.points, (point) => point.x);
+      driven.pointY = Float64Array.from(path.points, (point) => point.y);
+      driven.pointHeading = Float64Array.from(path.points, (point) => point.heading);
+      driven.pointDistance = Float64Array.from(path.points, (point) => point.distanceAlongPath);
+    }
+
+    if (path.points.length < 2) {
+      return null;
+    }
+
+    const projection = projectOntoPath(path, vehicle, this.pathCursor);
+    this.pathCursor = projection.nearestIndex;
+    driven.x = vehicle.x;
+    driven.y = vehicle.y;
+    driven.heading = vehicle.heading;
+    driven.startIndex = projection.nearestIndex + 1;
+    driven.endIndex = path.points.length;
+    driven.startDistance = projection.distanceAlongPathMeters;
+
+    return driven;
   }
 
   private updatePlannedOffsets(lanePlans: readonly IEdgeLanePlan[] | null): void {

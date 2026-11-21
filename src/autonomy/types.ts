@@ -95,6 +95,18 @@ export const defaultVehicleParameters: IVehicleParameters = {
   maxSpeed: 15,
 };
 
+export interface IVehicleBody {
+  centreAheadMeters: number;
+  lengthMeters: number;
+  widthMeters: number;
+}
+
+export const defaultVehicleBody: IVehicleBody = {
+  centreAheadMeters: defaultVehicleParameters.wheelbaseMeters / 2,
+  lengthMeters: 4.5,
+  widthMeters: 1.8,
+};
+
 export interface IPathPoint {
   x: number;
   y: number;

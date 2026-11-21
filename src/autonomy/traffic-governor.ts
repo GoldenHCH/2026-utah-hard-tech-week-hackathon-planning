@@ -1,4 +1,5 @@
 import type { ControlPolicy } from './learned/types';
+import { defaultVehicleBody } from './types';
 import type { IDrivablePath, IVehicleParameters, IVehicleState } from './types';
 
 export type TrafficStopReason = 'red' | 'yellow' | 'stop-sign' | 'yield';
@@ -58,7 +59,7 @@ export interface ITrafficGovernor {
 }
 
 export const defaultTrafficGovernorParameters: ITrafficGovernorParameters = {
-  frontReachMeters: 3.7,
+  frontReachMeters: defaultVehicleBody.centreAheadMeters + defaultVehicleBody.lengthMeters / 2,
   stopMarginMeters: 0.5,
   leadBodyLengthMeters: 4.5,
   minimumGapMeters: 2,

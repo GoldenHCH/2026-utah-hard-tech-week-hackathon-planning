@@ -63,6 +63,7 @@ export const conflictMetres = 3.4;
 export const exitClearMetres = 1.5;
 export const bodyHalfLengthMetres = 2.25;
 export const bodyHalfWidthMetres = 0.9;
+export const obstacleMarginMetres = 0.3;
 
 const sampleSpacingMetres = 0.5;
 export const holdClearanceMetres = 3.0;
@@ -252,23 +253,35 @@ export function sweepBodyGap(movement: Movement, x: number, y: number, heading: 
 }
 
 export function bodyGap(firstX: number, firstY: number, firstHeading: number, secondX: number, secondY: number, secondHeading: number): number {
-  let gap = Number.NEGATIVE_INFINITY;
-
-  for (const axis of [firstHeading, firstHeading + Math.PI / 2, secondHeading, secondHeading + Math.PI / 2]) {
-    const axisX = Math.cos(axis);
-    const axisY = Math.sin(axis);
-    const separation = Math.abs((secondX - firstX) * axisX + (secondY - firstY) * axisY);
-    gap = Math.max(gap, separation - bodyExtent(firstHeading, axisX, axisY) - bodyExtent(secondHeading, axisX, axisY));
-  }
-
-  return gap;
+  return boxGap(firstX, firstY, firstHeading, bodyHalfLengthMetres, bodyHalfWidthMetres, secondX, secondY, secondHeading, bodyHalfLengthMetres, bodyHalfWidthMetres);
 }
 
-function bodyExtent(heading: number, axisX: number, axisY: number): number {
-  const along = Math.cos(heading) * axisX + Math.sin(heading) * axisY;
-  const across = -Math.sin(heading) * axisX + Math.cos(heading) * axisY;
+export function boxGap(
+  firstX: number,
+  firstY: number,
+  firstHeading: number,
+  firstHalfLength: number,
+  firstHalfWidth: number,
+  secondX: number,
+  secondY: number,
+  secondHeading: number,
+  secondHalfLength: number,
+  secondHalfWidth: number,
+): number {
+  const firstCos = Math.cos(firstHeading);
+  const firstSin = Math.sin(firstHeading);
+  const secondCos = Math.cos(secondHeading);
+  const secondSin = Math.sin(secondHeading);
+  const dx = secondX - firstX;
+  const dy = secondY - firstY;
+  const alongCos = Math.abs(firstCos * secondCos + firstSin * secondSin);
+  const alongSin = Math.abs(firstCos * secondSin - firstSin * secondCos);
+  const onFirstLength = Math.abs(dx * firstCos + dy * firstSin) - firstHalfLength - secondHalfLength * alongCos - secondHalfWidth * alongSin;
+  const onFirstWidth = Math.abs(-dx * firstSin + dy * firstCos) - firstHalfWidth - secondHalfLength * alongSin - secondHalfWidth * alongCos;
+  const onSecondLength = Math.abs(dx * secondCos + dy * secondSin) - secondHalfLength - firstHalfLength * alongCos - firstHalfWidth * alongSin;
+  const onSecondWidth = Math.abs(-dx * secondSin + dy * secondCos) - secondHalfWidth - firstHalfLength * alongSin - firstHalfWidth * alongCos;
 
-  return bodyHalfLengthMetres * Math.abs(along) + bodyHalfWidthMetres * Math.abs(across);
+  return Math.max(onFirstLength, onFirstWidth, onSecondLength, onSecondWidth);
 }
 
 export function buildJunctionGeometry(network: RoadNetwork, junctionOverride?: (node: NodeGeometry, roads: number) => boolean): JunctionGeometry {

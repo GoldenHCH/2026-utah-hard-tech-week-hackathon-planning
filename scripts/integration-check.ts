@@ -1,13 +1,17 @@
 import { readFileSync } from 'node:fs';
+import { laneChangeWindows, laneOffsetAt } from '../src/autonomy/lanes';
 import { createNeuralPolicy, validateDrivingPolicyModel } from '../src/autonomy/learned/policy';
+import { buildTripLanePath } from '../src/autonomy/path';
+import { planTrip } from '../src/autonomy/planner';
 import type { IControlPolicyDescriptor } from '../src/autonomy/learned/types';
 import { createTrafficGovernor, defaultTrafficGovernorParameters } from '../src/autonomy/traffic-governor';
 import type { ControlPolicy } from '../src/autonomy/learned/types';
 import { defaultVehicleParameters } from '../src/autonomy/types';
+import type { IDrivablePath, IEdgeLanePlan, IRoadLocation, IVehicleState } from '../src/autonomy/types';
 import { DemoScenario } from '../src/integration/demo-scenario';
 import { RideSimulation } from '../src/integration/ride-simulation';
 import { RobotaxiTrafficLink } from '../src/integration/traffic-link';
-import { roadLocationAtNode } from '../src/integration/world-to-road-graph';
+import { buildRoadGraph, roadLocationAtNode } from '../src/integration/world-to-road-graph';
 import { createTrafficSystem } from '../src/simulation/traffic';
 import { buildJunctionGeometry, holdClearance, holdClearanceMetres, holdRearDistance } from '../src/simulation/traffic/junctions';
 import { buildRoadNetwork, poseWithOffset } from '../src/simulation/traffic/lanes';
@@ -59,6 +63,19 @@ interface IRunStats {
   deadlockReleases: number;
 }
 
+interface ISweptTarget {
+  label: string;
+  path: IDrivablePath;
+  route: string[];
+  lanePlans: IEdgeLanePlan[];
+  index: number;
+}
+
+interface ISweepTruth {
+  firstOverlapMeters: number;
+  minimumGapMeters: number;
+}
+
 interface IScriptedCar {
   edge: WorldEdge;
   laneOffset: number;
@@ -101,6 +118,18 @@ const phantomMaxLeadHoldSeconds = 5;
 const phantomCrossLaneOffsets = [3.5, 7];
 const crossingObstacleCase = { inEdge: 1469, outEdge: 1471, approachMeters: 60, offsetsMeters: [2.5, 3.0, 3.3], anglesDegrees: [60, 90], extraSeconds: 90 };
 const crossingObstacleId = 'stalled-crossing-car';
+const laneMismatchObstacle = { inEdge: 1154, outEdge: 650, approachMeters: 60, intoExitMeters: 4, extraSeconds: 90 };
+const sweptObstacle = {
+  approachMeters: 25,
+  horizonMeters: 90,
+  resampleMeters: 0.1,
+  offsetsMeters: [-5, -3.5, -2.6, -1.8, -1, -0.4, 0, 0.4, 1, 1.8, 2.6, 3.5, 5],
+  anglesDegrees: [0, 45, 90],
+  marginMeters: 0.3,
+  clearSlackMeters: 0.05,
+  reportSlackMeters: 0.05,
+  id: 'stationary-obstacle',
+};
 const narrowRoad = { approachEdge: 377, narrowEdge: 374, oncomingEdge: 375, feederEdge: 373, vehicleCount: 4, pickupBeforeEndMeters: 40, feederDistanceMeters: 30, everySeconds: 6, streamSeconds: 150, maxWaitSeconds: 60 };
 const deadlockRespawn = { edgeId: 12, robotaxiDistanceMeters: 70, npcDistanceMeters: 30, stepSeconds: 0.1, limitSeconds: 40, releaseSeconds: 20, slackSeconds: 5 };
 const wrongWay = { edgesToTest: 20, clearOfEndsMeters: 30, farRouteEdgeId: 0 };
@@ -1014,6 +1043,303 @@ function checkCrossingObstacles(world: World): void {
   );
 }
 
+function boxSeparation(first: IBox, second: IBox): number {
+  const dx = second.x - first.x;
+  const dy = second.y - first.y;
+  let separation = Number.NEGATIVE_INFINITY;
+
+  for (const angle of [first.heading, first.heading + Math.PI / 2, second.heading, second.heading + Math.PI / 2]) {
+    const axisX = Math.cos(angle);
+    const axisY = Math.sin(angle);
+    separation = Math.max(separation, Math.abs(dx * axisX + dy * axisY) - projectedRadius(first, axisX, axisY) - projectedRadius(second, axisX, axisY));
+  }
+
+  return separation;
+}
+
+function nearestPathIndex(path: IDrivablePath, x: number, y: number): number {
+  let best = 0;
+  let bestDistance = Number.POSITIVE_INFINITY;
+
+  path.points.forEach((point, index) => {
+    const distance = Math.hypot(point.x - x, point.y - y);
+
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = index;
+    }
+  });
+
+  return best;
+}
+
+function sweptTruth(path: IDrivablePath, startIndex: number, obstacle: IBox): ISweepTruth {
+  const start = path.points[startIndex];
+  let firstOverlapMeters = Number.POSITIVE_INFINITY;
+  let minimumGapMeters = Number.POSITIVE_INFINITY;
+
+  if (!start) {
+    return { firstOverlapMeters, minimumGapMeters };
+  }
+
+  for (let index = startIndex; index + 1 < path.points.length; index += 1) {
+    const from = path.points[index];
+    const to = path.points[index + 1];
+
+    if (!from || !to || from.distanceAlongPath - start.distanceAlongPath > sweptObstacle.horizonMeters) {
+      break;
+    }
+
+    const span = Math.max(1e-6, to.distanceAlongPath - from.distanceAlongPath);
+    const turn = Math.atan2(Math.sin(to.heading - from.heading), Math.cos(to.heading - from.heading));
+
+    for (let along = 0; along < span; along += sweptObstacle.resampleMeters) {
+      const share = along / span;
+      const heading = from.heading + turn * share;
+      const body = bodyBox(from.x + (to.x - from.x) * share, from.y + (to.y - from.y) * share, heading, robotaxiCentreAheadMeters);
+      const gap = boxSeparation(body, obstacle);
+      minimumGapMeters = Math.min(minimumGapMeters, gap);
+
+      if (gap < 0 && !Number.isFinite(firstOverlapMeters)) {
+        firstOverlapMeters = from.distanceAlongPath + along - start.distanceAlongPath;
+      }
+    }
+  }
+
+  return { firstOverlapMeters, minimumGapMeters };
+}
+
+function sweptTargets(world: World): ISweptTarget[] {
+  const graph = buildRoadGraph(world);
+  const targets: ISweptTarget[] = [];
+  const plan = (from: IRoadLocation, to: IRoadLocation): { path: IDrivablePath; route: string[]; lanePlans: IEdgeLanePlan[] } | null => {
+    const trip = planTrip(graph, from, to);
+
+    if (trip.kind !== 'found') {
+      return null;
+    }
+
+    const lanePath = buildTripLanePath(graph, trip);
+
+    return { path: lanePath.path, route: trip.edgeIds, lanePlans: lanePath.lanePlans };
+  };
+  const atEdge = (edgeId: number, distance: number, plans: readonly IEdgeLanePlan[]): Point => {
+    const lanePlan = plans.find((candidate) => candidate.edgeId === String(edgeId));
+    const pose = poseAlong(world.edgeById(edgeId), distance, lanePlan ? laneOffsetAt(lanePlan, distance) : 0);
+
+    return [pose.x, pose.y];
+  };
+  const crossing = world.edgeById(crossingObstacleCase.inEdge);
+  const through604 = plan(
+    { edgeId: String(crossingObstacleCase.inEdge), distanceAlongEdgeMeters: crossing.length - crossingObstacleCase.approachMeters },
+    { edgeId: String(crossingObstacleCase.outEdge), distanceAlongEdgeMeters: 30 },
+  );
+
+  if (through604) {
+    const node = world.nodeById(crossing.to);
+    targets.push({ label: `node ${crossing.to} straight`, ...through604, index: nearestPathIndex(through604.path, node.x, node.y) });
+  }
+
+  const mismatch = world.edgeById(laneMismatchObstacle.inEdge);
+  const through189 = plan(
+    { edgeId: String(laneMismatchObstacle.inEdge), distanceAlongEdgeMeters: mismatch.length - laneMismatchObstacle.approachMeters },
+    { edgeId: String(laneMismatchObstacle.outEdge), distanceAlongEdgeMeters: 30 },
+  );
+
+  if (through189) {
+    const point = atEdge(laneMismatchObstacle.outEdge, laneMismatchObstacle.intoExitMeters, through189.lanePlans);
+    targets.push({ label: `node ${mismatch.to} four lanes into two`, ...through189, index: nearestPathIndex(through189.path, point[0], point[1]) });
+  }
+
+  const demo = plan(roadLocationAtNode(world, world.landmark('airport').nodeId, 8), roadLocationAtNode(world, world.landmark('venue').nodeId, 8));
+
+  if (demo) {
+    for (const turn of ['left', 'right'] as const) {
+      const turnIndex = demo.lanePlans.findIndex((lanePlan, index) => lanePlan.turn === turn && index + 1 < demo.lanePlans.length);
+      const edgeId = demo.route[turnIndex];
+
+      if (turnIndex >= 0 && edgeId !== undefined) {
+        const node = world.nodeById(world.edgeById(Number(edgeId)).to);
+        targets.push({ label: `demo ${turn} turn at node ${node.id}`, ...demo, index: nearestPathIndex(demo.path, node.x, node.y) });
+      }
+    }
+
+    const changing = demo.lanePlans.find((lanePlan) => laneChangeWindows(lanePlan).length > 0);
+    const window = changing ? laneChangeWindows(changing)[0] : undefined;
+
+    if (changing && window) {
+      const point = atEdge(Number(changing.edgeId), (window.fromDistanceMeters + window.toDistanceMeters) / 2, demo.lanePlans);
+      targets.push({ label: `demo lane change on edge ${changing.edgeId}`, ...demo, index: nearestPathIndex(demo.path, point[0], point[1]) });
+    }
+  }
+
+  return targets;
+}
+
+function checkLaneMismatchObstacle(world: World): void {
+  const inEdge = world.edgeById(laneMismatchObstacle.inEdge);
+  const ride = (obstacle: ExternalVehicle | null, limitSeconds: number): { pose: IBox | null; overlaps: number; completed: boolean; seconds: number } => {
+    const simulation = createSimulation(world, null, 0);
+    const traffic = simulation.getTraffic();
+
+    if (traffic && obstacle) {
+      const originalStep = traffic.step.bind(traffic);
+      traffic.step = (dtSimSeconds: number, external: readonly ExternalVehicle[]): void => originalStep(dtSimSeconds, [...external, obstacle]);
+    }
+
+    const decision = simulation.requestRide(
+      { edgeId: String(laneMismatchObstacle.inEdge), distanceAlongEdgeMeters: inEdge.length - laneMismatchObstacle.approachMeters },
+      { edgeId: String(laneMismatchObstacle.outEdge), distanceAlongEdgeMeters: 30 },
+    );
+    const obstacleBox = obstacle ? bodyBox(obstacle.x, obstacle.y, obstacle.heading, npcCentreAheadMeters) : null;
+    const stepLimit = Math.round(limitSeconds / physicsStepSeconds);
+    let pose: IBox | null = null;
+    let overlaps = 0;
+    let steps = 0;
+
+    while (decision.accepted && simulation.getSnapshot().state !== 'TRIP_COMPLETED' && steps < stepLimit) {
+      simulation.advance(advancePerStepSeconds);
+      steps += 1;
+      const car = simulation.getSnapshot().car;
+      const taxiBox = bodyBox(car.x, car.y, car.heading, robotaxiCentreAheadMeters);
+      const projection = simulation.getTrafficLink()?.getLastProjection();
+
+      if (!pose && projection?.edgeId === laneMismatchObstacle.outEdge && projection.distanceAlongEdge >= laneMismatchObstacle.intoExitMeters) {
+        pose = taxiBox;
+      }
+
+      if (obstacleBox && boxesOverlap(taxiBox, obstacleBox)) {
+        overlaps += 1;
+      }
+    }
+
+    return { pose, overlaps, completed: simulation.getSnapshot().state === 'TRIP_COMPLETED', seconds: steps * physicsStepSeconds };
+  };
+  const reference = ride(null, rideTimeLimitSeconds);
+  const pose = reference.pose;
+
+  if (!pose || !reference.completed) {
+    record('stalled car on the robotaxi\'s own path out of a lane drop is never overlapped', false, `reference ride ${laneMismatchObstacle.inEdge}->${laneMismatchObstacle.outEdge} did not complete`);
+
+    return;
+  }
+
+  const heading = pose.heading + Math.PI / 2;
+  const obstacle: ExternalVehicle = {
+    id: crossingObstacleId,
+    x: pose.x - Math.cos(heading) * npcCentreAheadMeters,
+    y: pose.y - Math.sin(heading) * npcCentreAheadMeters,
+    heading,
+    speed: 0,
+    length: 4.5,
+    width: 1.8,
+  };
+  const blocked = ride(obstacle, reference.seconds + laneMismatchObstacle.extraSeconds);
+  record(
+    'stalled car on the robotaxi\'s own path out of a lane drop is never overlapped',
+    blocked.overlaps === 0,
+    `node ${inEdge.to} (${laneMismatchObstacle.inEdge}->${laneMismatchObstacle.outEdge}, four lanes into two): car at 90 deg centred on the robotaxi's own body ${laneMismatchObstacle.intoExitMeters} m into edge ${laneMismatchObstacle.outEdge}: ${blocked.completed ? 'passed' : 'waited'}, ${blocked.overlaps} overlapping samples`,
+  );
+}
+
+function checkSweptObstacles(world: World): void {
+  const outcomes: string[] = [];
+  const failures: string[] = [];
+  let inWay = 0;
+  let clear = 0;
+  let between = 0;
+
+  for (const target of sweptTargets(world)) {
+    const point = target.path.points[target.index];
+
+    if (!point) {
+      continue;
+    }
+
+    let startIndex = target.index;
+
+    while (startIndex > 0 && point.distanceAlongPath - (target.path.points[startIndex]?.distanceAlongPath ?? 0) < sweptObstacle.approachMeters) {
+      startIndex -= 1;
+    }
+
+    const start = target.path.points[startIndex];
+
+    if (!start) {
+      continue;
+    }
+
+    const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
+    const link = new RobotaxiTrafficLink(world, traffic);
+    const vehicle: IVehicleState = { x: start.x, y: start.y, heading: start.heading, speed: 0, steeringAngle: 0 };
+
+    for (let index = 0; index < startIndex; index += 5) {
+      const along = target.path.points[index];
+
+      if (along) {
+        link.project({ x: along.x, y: along.y, heading: along.heading, speed: 0, steeringAngle: 0 }, target.route);
+      }
+    }
+
+    const centreX = point.x + Math.cos(point.heading) * robotaxiCentreAheadMeters;
+    const centreY = point.y + Math.sin(point.heading) * robotaxiCentreAheadMeters;
+    let targetInWay = 0;
+    let targetClear = 0;
+
+    for (const angleDegrees of sweptObstacle.anglesDegrees) {
+      for (const offset of sweptObstacle.offsetsMeters) {
+        const heading = point.heading + (angleDegrees * Math.PI) / 180;
+        const obstacleBox: IBox = {
+          x: centreX + Math.cos(point.heading - Math.PI / 2) * offset,
+          y: centreY + Math.sin(point.heading - Math.PI / 2) * offset,
+          heading,
+          halfLength: halfLengthMeters,
+          halfWidth: halfWidthMeters,
+        };
+        const obstacle: ExternalVehicle = {
+          id: sweptObstacle.id,
+          x: obstacleBox.x - Math.cos(heading) * npcCentreAheadMeters,
+          y: obstacleBox.y - Math.sin(heading) * npcCentreAheadMeters,
+          heading,
+          speed: 0,
+          length: 2 * halfLengthMeters,
+          width: 2 * halfWidthMeters,
+        };
+        traffic.step(0.1, [link.externalVehicle(vehicle), obstacle]);
+        const lead = link.sense(vehicle, target.route, target.lanePlans, target.path)?.lead ?? null;
+        const truth = sweptTruth(target.path, startIndex, obstacleBox);
+        const describe = `${target.label}, ${offset} m at ${angleDegrees} deg`;
+
+        if (truth.minimumGapMeters < 0) {
+          inWay += 1;
+          targetInWay += 1;
+          const triggeredAt = lead ? lead.distanceMeters - defaultTrafficGovernorParameters.leadBodyLengthMeters - sweptObstacle.marginMeters : Number.POSITIVE_INFINITY;
+
+          if (triggeredAt > truth.firstOverlapMeters + sweptObstacle.reportSlackMeters) {
+            failures.push(`${describe}: overlaps after ${truth.firstOverlapMeters.toFixed(2)} m, ${lead ? `reported at ${triggeredAt.toFixed(2)} m` : 'not reported'}`);
+          }
+        } else if (truth.minimumGapMeters > sweptObstacle.marginMeters + sweptObstacle.clearSlackMeters) {
+          clear += 1;
+          targetClear += 1;
+
+          if (lead) {
+            failures.push(`${describe}: ${truth.minimumGapMeters.toFixed(2)} m clear of the swept body, reported as a lead ${lead.distanceMeters.toFixed(1)} m ahead`);
+          }
+        } else {
+          between += 1;
+        }
+      }
+    }
+
+    outcomes.push(`${target.label} (${targetInWay} in the way, ${targetClear} clear)`);
+  }
+
+  record(
+    'look-ahead: a car on the robotaxi\'s driven path is a lead, a car clear of it is not',
+    failures.length === 0 && outcomes.length >= 5 && inWay > 0 && clear > 0,
+    `stationary car ${sweptObstacle.approachMeters} m ahead on the planned path, offsets ${sweptObstacle.offsetsMeters.join('/')} m at ${sweptObstacle.anglesDegrees.join('/')} deg, robotaxi body swept along that path at ${sweptObstacle.resampleMeters} m: ${outcomes.join('; ')}; ${inWay} overlapping cases reported no later than the first overlap, ${clear} cases more than ${sweptObstacle.marginMeters + sweptObstacle.clearSlackMeters} m clear never reported, ${between} within the margin unchecked${failures.length === 0 ? '' : `; FAILURES: ${failures.slice(0, 8).join('; ')}`}`,
+  );
+}
+
 function simulateYieldHold(blockersWaiting: (seconds: number, releasedAtSeconds: number | null) => boolean): { releasedAtSeconds: number | null; enteredAtSeconds: number | null; releases: number; enteredWhileMoving: boolean } {
   let now = 0;
   let position = 0;
@@ -1431,6 +1757,8 @@ function main(): void {
   const holdRuns = [...runs, browserPaced];
   checkOffEdgeStopSign(world);
   checkCrossingObstacles(world);
+  checkSweptObstacles(world);
+  checkLaneMismatchObstacle(world);
   checkStopLineSetbacks(world);
   checkWrongWayPlacement(world);
   checkDeadlockRespawn(world);
