@@ -145,7 +145,7 @@ const narrowRoad = { approachEdge: 377, narrowEdge: 374, oncomingEdge: 375, feed
 const deadlockRespawn = { edgeId: 12, robotaxiDistanceMeters: 70, npcDistanceMeters: 30, stepSeconds: 0.1, limitSeconds: 40, releaseSeconds: 20, slackSeconds: 5 };
 const wrongWay = { edgesToTest: 20, clearOfEndsMeters: 30, farRouteEdgeId: 0 };
 const predictionSweep = { idleSeconds: [0, 22.5, 30, 52.5] };
-const yieldRelease = { lineMeters: 20, limitSeconds: 120, stepSeconds: 0.02, interruptAfterReleaseSeconds: 0.5, interruptSeconds: 15 };
+const yieldRelease = { lineMeters: 20, limitSeconds: 120, stepSeconds: 0.02, interruptAfterReleaseSeconds: 0.5, interruptSeconds: 35, rollingPeriodSeconds: 5, rollingPauseSeconds: 2.5 };
 const yieldBlockerCheck = { otherId: 'priority-car', creditSeconds: 1.5, movingSpeedMps: 6 };
 const offEdgeStop = { edgeId: 56, x: -106.3, y: -353.8, heading: Math.PI, distance: 216.71, laneOffset: 8.75 };
 const offEdgeReleaseSeconds = 1.5;
@@ -1351,8 +1351,15 @@ function checkSweptObstacles(world: World): void {
   );
 }
 
-function simulateYieldHold(blockersWaiting: (seconds: number, releasedAtSeconds: number | null) => boolean): { releasedAtSeconds: number | null; enteredAtSeconds: number | null; releases: number; enteredWhileMoving: boolean } {
+function simulateYieldHold(blockersWaiting: (seconds: number, releasedAtSeconds: number | null) => boolean): {
+  releasedAtSeconds: number | null;
+  enteredAtSeconds: number | null;
+  releases: number;
+  releaseTimes: number[];
+  enteredWhileMoving: boolean;
+} {
   let now = 0;
+  const releaseTimes: number[] = [];
   let position = 0;
   let speed = 0;
   let releasedAtSeconds: number | null = null;
@@ -1382,8 +1389,9 @@ function simulateYieldHold(blockersWaiting: (seconds: number, releasedAtSeconds:
     waiting = blockersWaiting(now, releasedAtSeconds);
     const output = governor.policy({ x: position, y: 0, heading: 0, speed, steeringAngle: 0 }, { points: [], totalLengthMeters: 0 }, { distancesMeters: [], targetSpeedsMps: [] }, { nearestIndex: 0 }, defaultVehicleParameters);
 
-    if (releasedAtSeconds === null && governor.getState().deadlockReleases > 0) {
-      releasedAtSeconds = now;
+    if (governor.getState().deadlockReleases > releaseTimes.length) {
+      releaseTimes.push(now);
+      releasedAtSeconds ??= now;
     }
 
     speed = Math.max(0, speed + output.command.acceleration * yieldRelease.stepSeconds);
@@ -1396,15 +1404,20 @@ function simulateYieldHold(blockersWaiting: (seconds: number, releasedAtSeconds:
     }
   }
 
-  return { releasedAtSeconds, enteredAtSeconds, releases: governor.getState().deadlockReleases, enteredWhileMoving };
+  return { releasedAtSeconds, enteredAtSeconds, releases: governor.getState().deadlockReleases, releaseTimes, enteredWhileMoving };
 }
 
 function checkYieldRelease(world: World): void {
   const moving = simulateYieldHold(() => false);
   const stopped = simulateYieldHold(() => true);
   const interrupted = simulateYieldHold((seconds, releasedAt) => releasedAt === null || seconds < releasedAt + yieldRelease.interruptAfterReleaseSeconds || seconds > releasedAt + yieldRelease.interruptAfterReleaseSeconds + yieldRelease.interruptSeconds);
+  const rolling = simulateYieldHold((seconds) => seconds % yieldRelease.rollingPeriodSeconds < yieldRelease.rollingPauseSeconds);
   const describe = (run: ReturnType<typeof simulateYieldHold>): string =>
-    `${run.releases} releases, ${run.releasedAtSeconds === null ? 'never released' : `released at ${run.releasedAtSeconds.toFixed(1)} s`}, ${run.enteredAtSeconds === null ? 'never entered' : `entered at ${run.enteredAtSeconds.toFixed(1)} s`}`;
+    `${run.releases} releases${run.releaseTimes.length > 0 ? ` at ${run.releaseTimes.map((time) => `${time.toFixed(1)} s`).join(', ')}` : ''}, ${run.enteredAtSeconds === null ? 'never entered' : `entered at ${run.enteredAtSeconds.toFixed(1)} s`}`;
+  const settle = defaultTrafficGovernorParameters.blockersStoppedSeconds;
+  const firstRelease = interrupted.releaseTimes[0];
+  const secondRelease = interrupted.releaseTimes[1];
+  const stoppedAgainAt = firstRelease === undefined ? null : firstRelease + yieldRelease.interruptAfterReleaseSeconds + yieldRelease.interruptSeconds;
   record(
     `yield hold: no ${defaultTrafficGovernorParameters.deadlockReleaseSeconds} s release while a priority car is moving`,
     moving.releases === 0 && moving.enteredAtSeconds === null,
@@ -1412,8 +1425,20 @@ function checkYieldRelease(world: World): void {
   );
   record(
     `yield hold: released after ${defaultTrafficGovernorParameters.deadlockReleaseSeconds} s when every blocker is stopped, re-held if one starts moving`,
-    stopped.releases === 1 && stopped.enteredAtSeconds !== null && interrupted.enteredAtSeconds !== null && !interrupted.enteredWhileMoving && interrupted.releases === 2,
-    `only stopped mutual waiters: ${describe(stopped)}; a priority car starts moving ${yieldRelease.interruptAfterReleaseSeconds} s after the release for ${yieldRelease.interruptSeconds} s: ${describe(interrupted)}, entered while it moved ${interrupted.enteredWhileMoving ? 'yes' : 'no'}`,
+    stopped.releases === 1 &&
+      stopped.enteredAtSeconds !== null &&
+      interrupted.enteredAtSeconds !== null &&
+      !interrupted.enteredWhileMoving &&
+      interrupted.releases === 2 &&
+      secondRelease !== undefined &&
+      stoppedAgainAt !== null &&
+      secondRelease >= stoppedAgainAt + settle - yieldRelease.stepSeconds,
+    `only stopped mutual waiters: ${describe(stopped)}; a priority car starts moving ${yieldRelease.interruptAfterReleaseSeconds} s after the release for ${yieldRelease.interruptSeconds} s: ${describe(interrupted)}, second release ${secondRelease === undefined || stoppedAgainAt === null ? 'none' : `${(secondRelease - stoppedAgainAt).toFixed(1)} s after it stopped again (needs ${settle} s)`}, entered while it moved ${interrupted.enteredWhileMoving ? 'yes' : 'no'}`,
+  );
+  record(
+    `yield hold: no release on a momentary stop of a priority car in a rolling queue`,
+    rolling.releases === 0 && rolling.enteredAtSeconds === null,
+    `blockers stopped ${yieldRelease.rollingPauseSeconds} s of every ${yieldRelease.rollingPeriodSeconds} s for ${yieldRelease.limitSeconds} s: ${describe(rolling)}`,
   );
 
   const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });

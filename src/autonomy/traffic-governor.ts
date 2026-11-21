@@ -40,6 +40,7 @@ export interface ITrafficGovernorParameters {
   approachResponseSeconds: number;
   holdingAccelerationMps2: number;
   deadlockReleaseSeconds: number;
+  blockersStoppedSeconds: number;
   releasedLineToleranceMeters: number;
   stalledSpeedMps: number;
 }
@@ -72,6 +73,7 @@ export const defaultTrafficGovernorParameters: ITrafficGovernorParameters = {
   approachResponseSeconds: 0.5,
   holdingAccelerationMps2: 0.5,
   deadlockReleaseSeconds: 30,
+  blockersStoppedSeconds: 4,
   releasedLineToleranceMeters: 3,
   stalledSpeedMps: 0.2,
 };
@@ -96,6 +98,7 @@ export function createTrafficGovernor(
   let state: ITrafficGovernorState = { cause: null, holding: false, limitMps2: Number.POSITIVE_INFINITY, situation: null, deadlockReleases: 0 };
   let yellowDecision: { stopDistanceMeters: number; stop: boolean } | null = null;
   let stalledSinceSeconds: number | null = null;
+  let blockersStoppedSinceSeconds: number | null = null;
   let releasedLine: IReleasedLine | null = null;
   let deadlockReleases = 0;
 
@@ -128,15 +131,19 @@ export function createTrafficGovernor(
 
     if (now === undefined || cause !== 'yield' || vehicle.speed >= parameters.stalledSpeedMps || stopDistanceMeters === null) {
       stalledSinceSeconds = null;
+      blockersStoppedSinceSeconds = null;
 
       return;
     }
 
     stalledSinceSeconds ??= now;
+    blockersStoppedSinceSeconds = situation?.stopBlockersWaiting === true ? (blockersStoppedSinceSeconds ?? now) : null;
+    const blockersSettled = blockersStoppedSinceSeconds !== null && now - blockersStoppedSinceSeconds >= parameters.blockersStoppedSeconds;
 
-    if (now - stalledSinceSeconds >= parameters.deadlockReleaseSeconds && situation?.stopBlockersWaiting === true) {
+    if (now - stalledSinceSeconds >= parameters.deadlockReleaseSeconds && blockersSettled) {
       releasedLine = linePoint(vehicle, stopDistanceMeters);
       stalledSinceSeconds = null;
+      blockersStoppedSinceSeconds = null;
       deadlockReleases += 1;
     }
   };
