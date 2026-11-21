@@ -142,6 +142,7 @@ const sweptObstacle = {
   id: 'stationary-obstacle',
 };
 const narrowRoad = { approachEdge: 377, narrowEdge: 374, oncomingEdge: 375, feederEdge: 373, vehicleCount: 4, pickupBeforeEndMeters: 40, feederDistanceMeters: 30, everySeconds: 6, streamSeconds: 150, maxWaitSeconds: 60 };
+const narrowClaim = { farMeters: 60, farSpeedMps: 10, waitingMeters: 0.5, watchSeconds: 8 };
 const deadlockRespawn = { edgeId: 12, robotaxiDistanceMeters: 70, npcDistanceMeters: 30, stepSeconds: 0.1, limitSeconds: 40, releaseSeconds: 20, slackSeconds: 5 };
 const wrongWay = { edgesToTest: 20, clearOfEndsMeters: 30, farRouteEdgeId: 0 };
 const predictionSweep = { idleSeconds: [0, 22.5, 30, 52.5] };
@@ -1776,6 +1777,56 @@ function runNarrowRoad(world: World): IRunStats {
   return monitor.getStats();
 }
 
+function narrowClaimHolds(world: World, beforeHoldMeters: number, speed: number): number {
+  const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 2 });
+  const network = buildRoadNetwork(world);
+  const approach = network.edges[network.edgeIndexById.get(narrowRoad.approachEdge) ?? -1];
+  const narrow = world.edgeById(narrowRoad.narrowEdge);
+  const lines = stopLinesFrom(world, traffic.signals());
+  const line = lines.get(narrowRoad.approachEdge)?.line;
+  const away = world.outgoingEdges(narrow.from).find((edge) => edge.id !== narrowRoad.narrowEdge)?.id ?? -1;
+
+  if (!approach || line === undefined) {
+    return Number.NaN;
+  }
+
+  const laneOffset = approach.laneOffsets[approach.laneOffsets.length - 1] ?? 0;
+  const distance = line - robotaxiFrontMeters - beforeHoldMeters;
+  const pose = poseWithOffset(approach, distance, laneOffset);
+  const robotaxi: ExternalVehicle = {
+    id: 'robotaxi',
+    x: pose.x,
+    y: pose.y,
+    heading: pose.heading,
+    speed,
+    length: 4.5,
+    width: 1.8,
+    centreAheadMeters: robotaxiCentreAheadMeters,
+    routePlacement: { edgeId: narrowRoad.approachEdge, distanceAlongEdge: distance, laneOffsetMeters: laneOffset },
+  };
+  const query = { edgeIds: [narrowRoad.approachEdge, narrowRoad.narrowEdge], edgeId: narrowRoad.approachEdge, distanceAlongEdge: distance, laneOffsetMeters: laneOffset, horizonMeters: 90 };
+  traffic.placeVehicle(0, narrowRoad.oncomingEdge, 5, away);
+  traffic.step(0.1, [robotaxi]);
+  traffic.placeVehicle(1, narrowRoad.feederEdge, narrowRoad.feederDistanceMeters, narrowRoad.oncomingEdge);
+
+  for (let elapsed = 0; elapsed < narrowClaim.watchSeconds; elapsed += 0.1) {
+    traffic.lookAhead(query);
+    traffic.step(0.1, [robotaxi]);
+  }
+
+  return traffic.metrics().narrowRoadHoldCount;
+}
+
+function checkNarrowClaimDistance(world: World): void {
+  const far = narrowClaimHolds(world, narrowClaim.farMeters, narrowClaim.farSpeedMps);
+  const waiting = narrowClaimHolds(world, narrowClaim.waitingMeters, 0);
+  record(
+    'Canyon Road is claimed only by a robotaxi waiting at it or about to enter',
+    far === 0 && waiting > 0,
+    `robotaxi ${narrowClaim.farMeters} m short of the edge ${narrowRoad.approachEdge} hold point at ${narrowClaim.farSpeedMps} m/s with a car on the oncoming lane: ${far} NPC holds at the far end; stopped ${narrowClaim.waitingMeters} m short of it: ${waiting} NPC holds`,
+  );
+}
+
 function checkDeadlockRespawn(world: World): void {
   const traffic = createTrafficSystem(world, { seed: trafficSeed, vehicleCount: 1 });
   const network = buildRoadNetwork(world);
@@ -2078,6 +2129,7 @@ function main(): void {
   checkWrongWayPlacement(world);
   checkUnplacedSensing(world);
   checkDeadlockRespawn(world);
+  checkNarrowClaimDistance(world);
   checkYieldRelease(world);
   checkPredictionPhaseSweep(world);
 

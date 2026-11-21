@@ -180,6 +180,8 @@ const oncomingPassMetres = 2.1;
 const oncomingHeadingRadians = (3 * Math.PI) / 4;
 const waitingOnExternalMetres = 15;
 const narrowRoadMetres = 4;
+const narrowClaimReachMetres = 5;
+const narrowClaimSeconds = 3;
 const externalDeadlockSeconds = 20;
 const leadMemorySeconds = 0.5;
 const signalScanSeconds = 0.25;
@@ -2569,7 +2571,9 @@ export class TrafficSystem {
             result.boxHoldReason = reason;
           }
 
-          if (matched && canStop && (oncoming || matched.narrowWaitEdge === exit.index)) {
+          const closeToHold = Math.max(0, holdAlong) <= Math.max(narrowClaimReachMetres, speed * narrowClaimSeconds);
+
+          if (matched && canStop && closeToHold && (oncoming || matched.narrowWaitEdge === exit.index)) {
             matched.narrowWaitEdge = exit.index;
             matched.narrowWaitTime = this._time;
           }
