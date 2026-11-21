@@ -196,6 +196,8 @@ const entryCreepSpeedMps = 2;
 const entrySlackSeconds = 2;
 const entryScanLimitSeconds = 20;
 const redLineBlockSeconds = 20;
+const redLineBoxReachMetres = 1;
+const stoppedAtBoxMetres = 8;
 const atLineMetres = 1.5;
 const routePathCapacity = 1024;
 const routePathStepMetres = 0.5;
@@ -1219,8 +1221,62 @@ export class TrafficSystem {
         this._time - external.leadNpcTime <= leadMemorySeconds &&
         external.speed < stoppedSpeedMps &&
         Math.abs(wrapAngle(external.heading - npc.heading)) > crossingHeadingRadians &&
-        !this._waitsForNarrowRoadFrom(external, npc.edgeIndex),
+        !this._waitsForNarrowRoadFrom(external, npc.edgeIndex) &&
+        this._boxesStoppedAt(external).some((nodeIndex) => this._nearBlockedBox(npc, nodeIndex)),
     );
+  }
+
+  private _boxesStoppedAt(external: TrackedExternal): number[] {
+    const first = this._network.edges[external.lookRoute[0] ?? -1];
+    const gapTo = (nodeIndex: number): number => this._boxGap(external.cx, external.cy, external.heading, external.length / 2, external.width / 2, nodeIndex);
+    const boxes: number[] = [];
+
+    if (first && this._junctions.reserve[first.fromIndex] && gapTo(first.fromIndex) <= stoppedAtBoxMetres) {
+      boxes.push(first.fromIndex);
+    }
+
+    for (const edgeIndex of external.lookRoute) {
+      const edge = this._network.edges[edgeIndex];
+
+      if (!edge) {
+        break;
+      }
+
+      if (!this._junctions.reserve[edge.toIndex]) {
+        continue;
+      }
+
+      if (gapTo(edge.toIndex) > stoppedAtBoxMetres) {
+        break;
+      }
+
+      boxes.push(edge.toIndex);
+    }
+
+    return boxes;
+  }
+
+  private _nearBlockedBox(npc: NpcVehicle, nodeIndex: number): boolean {
+    const cx = npc.x + Math.cos(npc.heading) * centreOffsetMetres;
+    const cy = npc.y + Math.sin(npc.heading) * centreOffsetMetres;
+
+    return this._boxGap(cx, cy, npc.heading, bodyHalfLengthMetres, bodyHalfWidthMetres, nodeIndex) <= redLineBoxReachMetres;
+  }
+
+  private _boxGap(cx: number, cy: number, heading: number, halfLength: number, halfWidth: number, nodeIndex: number): number {
+    const node = this._network.nodes[nodeIndex];
+
+    if (!node) {
+      return Number.POSITIVE_INFINITY;
+    }
+
+    const dx = node.x - cx;
+    const dy = node.y - cy;
+    const along = dx * Math.cos(heading) + dy * Math.sin(heading);
+    const across = -dx * Math.sin(heading) + dy * Math.cos(heading);
+    const outside = Math.hypot(Math.max(0, Math.abs(along) - halfLength), Math.max(0, Math.abs(across) - halfWidth));
+
+    return outside - (this._junctions.boxRadius[nodeIndex] ?? 0);
   }
 
   private _permitted(index: number, npc: NpcVehicle, gate: Gate): boolean {

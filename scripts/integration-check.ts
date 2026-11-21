@@ -133,6 +133,7 @@ const stopLineClearance = {
   exceptionEdgeIds: [375, 861, 995, 1025, 1169, 1280, 1290, 1319, 1341, 1344, 1347, 1350, 1486, 1500, 1507],
 };
 const redLineBlock = { approachEdge: 83, caughtEdge: 861, caughtLane: 0, caughtExitEdge: 865, exitEdge: 87, approachMeters: 60, limitSeconds: 1200, maxStopSeconds: 150, respawnSeconds: 20 };
+const redLineReach = { nearBeforeLineMeters: 0.5, farBeforeLineMeters: 60, exitMeters: 10, waitLimitSeconds: 120, watchSeconds: 30, stepSeconds: 0.1 };
 const sweptObstacle = {
   approachMeters: 25,
   horizonMeters: 90,
@@ -1932,6 +1933,72 @@ function checkNarrowQueueWait(world: World): void {
   );
 }
 
+function redLineRespawns(world: World, beforeLineMeters: number): { respawned: number; leadSeen: boolean; placed: boolean } {
+  const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 1 });
+  const link = new RobotaxiTrafficLink(world, traffic);
+  const lines = stopLinesFrom(world, traffic.signals());
+  const approachLine = lines.get(redLineBlock.approachEdge)?.line;
+  const caughtLine = lines.get(redLineBlock.caughtEdge)?.line;
+  const graph = buildRoadGraph(world);
+
+  if (approachLine === undefined || caughtLine === undefined) {
+    return { respawned: 0, leadSeen: false, placed: false };
+  }
+
+  const trip = planTrip(
+    graph,
+    { edgeId: String(redLineBlock.approachEdge), distanceAlongEdgeMeters: approachLine - robotaxiFrontMeters - beforeLineMeters },
+    { edgeId: String(redLineBlock.exitEdge), distanceAlongEdgeMeters: redLineReach.exitMeters },
+  );
+
+  if (trip.kind !== 'found') {
+    return { respawned: 0, leadSeen: false, placed: false };
+  }
+
+  const lanePath = buildTripLanePath(graph, trip);
+  const start = lanePath.path.points[0];
+
+  if (!start) {
+    return { respawned: 0, leadSeen: false, placed: false };
+  }
+
+  const vehicle: IVehicleState = { x: start.x, y: start.y, heading: start.heading, speed: 0, steeringAngle: 0 };
+  const phaseOf = (edgeId: number): SignalHeadState['phase'] | undefined => traffic.signals().find((head) => head.approachEdgeId === edgeId)?.phase;
+  let wasRed = true;
+  let placed = false;
+  let leadSeen = false;
+  let watched = 0;
+
+  for (let elapsed = 0; elapsed < redLineReach.waitLimitSeconds && watched < redLineReach.watchSeconds; elapsed += redLineReach.stepSeconds) {
+    const red = phaseOf(redLineBlock.caughtEdge) === 'red';
+
+    if (!placed && red && !wasRed) {
+      placed = traffic.placeVehicle(0, redLineBlock.caughtEdge, caughtLine - npcFrontMeters, redLineBlock.caughtExitEdge, redLineBlock.caughtLane);
+    }
+
+    wasRed = red;
+    traffic.step(redLineReach.stepSeconds, [link.externalVehicle(vehicle)]);
+    const lead = link.sense(vehicle, trip.edgeIds, lanePath.lanePlans, lanePath.path)?.lead ?? null;
+
+    if (placed) {
+      leadSeen = leadSeen || lead !== null;
+      watched += redLineReach.stepSeconds;
+    }
+  }
+
+  return { respawned: traffic.metrics().redLineBlockRespawnCount, leadSeen, placed };
+}
+
+function checkRedLineReach(world: World): void {
+  const near = redLineRespawns(world, redLineReach.nearBeforeLineMeters);
+  const far = redLineRespawns(world, redLineReach.farBeforeLineMeters);
+  record(
+    'the red-line respawn fires only for a car at the junction the stopped robotaxi is waiting at',
+    near.placed && far.placed && near.leadSeen && far.leadSeen && near.respawned > 0 && far.respawned === 0,
+    `robotaxi held still on edge ${redLineBlock.approachEdge} (route to ${redLineBlock.exitEdge}) while an NPC waits at edge ${redLineBlock.caughtEdge}'s red line across its path for ${redLineReach.watchSeconds} s: front ${redLineReach.nearBeforeLineMeters} m short of its own line: ${near.respawned} respawned${near.leadSeen ? '' : ', NPC never its lead'}; front ${redLineReach.farBeforeLineMeters} m short: ${far.respawned} respawned${far.leadSeen ? '' : ', NPC never its lead'}`,
+  );
+}
+
 function checkRedLineBackstop(world: World): void {
   const simulation = createSimulation(world, null, 1);
   const traffic = simulation.getTraffic();
@@ -1978,7 +2045,7 @@ function checkRedLineBackstop(world: World): void {
 
   record(
     `a car caught at a short link's red line every cycle never starves the robotaxi for ${redLineBlock.maxStopSeconds} s`,
-    placed > 0 && simulation.getSnapshot().state === 'TRIP_COMPLETED' && longest < redLineBlock.maxStopSeconds,
+    placed > 0 && simulation.getSnapshot().state === 'TRIP_COMPLETED' && longest < redLineBlock.maxStopSeconds && (traffic?.metrics().redLineBlockRespawnCount ?? 0) > 0,
     `robotaxi ${redLineBlock.approachEdge}->${redLineBlock.exitEdge} across Main Street at node ${approach.to}/${world.edgeById(redLineBlock.caughtEdge).to}, an NPC put at edge ${redLineBlock.caughtEdge}'s line in lane ${redLineBlock.caughtLane} each time it turns red (${placed} placed): longest stop ${longest.toFixed(1)} s, ${traffic?.metrics().redLineBlockRespawnCount ?? 0} blockers respawned after ${redLineBlock.respawnSeconds} s, state ${simulation.getSnapshot().state}`,
   );
 }
@@ -2406,6 +2473,7 @@ function main(): void {
   checkExitRoomOnTurn(world);
   checkExceptionWaits(world, checkStopLineClearance(world));
   checkRedLineBackstop(world);
+  checkRedLineReach(world);
   checkNarrowQueueWait(world);
   checkWrongWayPlacement(world);
   checkUnplacedSensing(world);
