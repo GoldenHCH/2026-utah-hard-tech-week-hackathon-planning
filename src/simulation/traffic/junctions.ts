@@ -47,6 +47,7 @@ export interface JunctionGeometry {
   boxRadius: number[];
   endZone: number[];
   startZone: number[];
+  holdSetback: number[];
   movements: Movement[];
   movementsByNode: number[][];
   movementKeys: Map<number, number>;
@@ -63,6 +64,7 @@ export const exitClearMetres = 1.5;
 
 const sampleSpacingMetres = 0.5;
 const holdClearanceMetres = 3.0;
+const holdSetbackMarginMetres = 0.3;
 const collinearRadians = (30 * Math.PI) / 180;
 const zoneShareOfEdge = 0.9;
 const maximumBlendMetres = 14;
@@ -299,6 +301,7 @@ export function buildJunctionGeometry(network: RoadNetwork, junctionOverride?: (
     boxRadius: new Array<number>(network.nodes.length).fill(0),
     endZone,
     startZone,
+    holdSetback: new Array<number>(network.edges.length).fill(0),
     movements: [],
     movementsByNode: network.nodes.map(() => []),
     movementKeys: new Map<number, number>(),
@@ -342,6 +345,20 @@ export function buildJunctionGeometry(network: RoadNetwork, junctionOverride?: (
   }
 
   for (const node of network.nodes) {
+    if (!junction[node.index]) {
+      continue;
+    }
+
+    for (const approachIndex of node.incoming) {
+      const approach = network.edges[approachIndex];
+
+      if (approach) {
+        geometry.holdSetback[approachIndex] = holdSetbackFor(geometry, node, approach);
+      }
+    }
+  }
+
+  for (const node of network.nodes) {
     let radius = 0;
 
     for (const edgeIndex of node.incoming) {
@@ -364,6 +381,17 @@ export function holdRearDistance(stopLine: number): number {
   const frontReach = Math.min(frontReachMetres, roomAhead);
 
   return Math.max(0.2, stopLine - frontReach);
+}
+
+function holdSetbackFor(geometry: JunctionGeometry, node: NodeGeometry, approach: EdgeGeometry): number {
+  const stopLine = approach.length - (geometry.endZone[approach.index] ?? 0);
+  const shortfall = holdShortfall(geometry, node, approach);
+
+  if (shortfall <= 0) {
+    return 0;
+  }
+
+  return Math.min(shortfall + holdSetbackMarginMetres, Math.max(0, stopLine - frontReachMetres - 1));
 }
 
 function holdShortfall(geometry: JunctionGeometry, node: NodeGeometry, approach: EdgeGeometry): number {

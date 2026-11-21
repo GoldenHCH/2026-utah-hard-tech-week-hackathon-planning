@@ -186,7 +186,7 @@ export function buildSignalSystem(
       };
     }
 
-    const stopDistance = Math.max(0.3, edge.length - endRadius);
+    const stopDistance = Math.max(0.3, edge.length - endRadius - (junctions.holdSetback[edge.index] ?? 0));
 
     return {
       kind,
