@@ -65,8 +65,9 @@ export const bodyHalfLengthMetres = 2.25;
 export const bodyHalfWidthMetres = 0.9;
 
 const sampleSpacingMetres = 0.5;
-const holdClearanceMetres = 3.0;
+export const holdClearanceMetres = 3.0;
 const holdSetbackMarginMetres = 0.3;
+const setbackStepMetres = 0.05;
 const collinearRadians = (30 * Math.PI) / 180;
 const zoneShareOfEdge = 0.9;
 const maximumBlendMetres = 14;
@@ -432,6 +433,47 @@ export function holdRearDistance(stopLine: number): number {
   return Math.max(0.2, stopLine - frontReach);
 }
 
+export interface HoldClearance {
+  downstream: number;
+  upstream: number;
+}
+
+export function holdClearance(geometry: JunctionGeometry, approach: EdgeGeometry, rear: number): HoldClearance {
+  let downstream = Number.POSITIVE_INFINITY;
+  let upstream = Number.POSITIVE_INFINITY;
+
+  for (let lane = 0; lane < approach.laneOffsets.length; lane += 1) {
+    const pose = poseWithOffset(approach, rear, laneOffsetOf(approach, lane));
+    const cx = pose.x + Math.cos(pose.heading) * centreOffsetMetres;
+    const cy = pose.y + Math.sin(pose.heading) * centreOffsetMetres;
+    downstream = Math.min(downstream, nearestMovementCentre(geometry, approach.toIndex, cx, cy, (movement) => movement.fromEdge === approach.index));
+    upstream = Math.min(upstream, nearestMovementCentre(geometry, approach.fromIndex, cx, cy, (movement) => movement.toEdge === approach.index));
+  }
+
+  return { downstream, upstream };
+}
+
+function nearestMovementCentre(geometry: JunctionGeometry, nodeIndex: number, x: number, y: number, skip: (movement: Movement) => boolean): number {
+  let nearest = Number.POSITIVE_INFINITY;
+
+  for (const movementId of geometry.movementsByNode[nodeIndex] ?? []) {
+    const movement = geometry.movements[movementId];
+
+    if (!movement || movement.span <= 0 || movement.reversing || skip(movement)) {
+      continue;
+    }
+
+    for (let index = 0; index < movement.px.length; index += 1) {
+      const heading = movement.ph[index] ?? 0;
+      const mx = (movement.px[index] ?? 0) + Math.cos(heading) * centreOffsetMetres;
+      const my = (movement.py[index] ?? 0) + Math.sin(heading) * centreOffsetMetres;
+      nearest = Math.min(nearest, Math.hypot(mx - x, my - y));
+    }
+  }
+
+  return nearest;
+}
+
 function holdSetbackFor(geometry: JunctionGeometry, node: NodeGeometry, approach: EdgeGeometry): number {
   const stopLine = approach.length - (geometry.endZone[approach.index] ?? 0);
   const shortfall = holdShortfall(geometry, node, approach);
@@ -440,7 +482,29 @@ function holdSetbackFor(geometry: JunctionGeometry, node: NodeGeometry, approach
     return 0;
   }
 
-  return Math.min(shortfall + holdSetbackMarginMetres, Math.max(0, stopLine - frontReachMetres - 1));
+  const limit = Math.min(shortfall + holdSetbackMarginMetres, Math.max(0, stopLine - frontReachMetres - 1));
+  const clearanceAt = (setback: number): HoldClearance => holdClearance(geometry, approach, holdRearDistance(stopLine - setback));
+  const upstreamFloor = Math.min(holdClearanceMetres, clearanceAt(0).upstream);
+  let fallback = 0;
+  let fallbackScore = Number.NEGATIVE_INFINITY;
+
+  for (let setback = 0; setback <= limit + 1e-9; setback += setbackStepMetres) {
+    const clearance = clearanceAt(setback);
+    const score = Math.min(clearance.downstream, clearance.upstream);
+
+    if (clearance.downstream >= holdClearanceMetres && clearance.upstream >= upstreamFloor - 1e-9) {
+      const padded = Math.min(limit, setback + holdSetbackMarginMetres);
+
+      return clearanceAt(padded).upstream >= upstreamFloor - 1e-9 ? padded : setback;
+    }
+
+    if (score > fallbackScore) {
+      fallbackScore = score;
+      fallback = setback;
+    }
+  }
+
+  return fallback;
 }
 
 function holdShortfall(geometry: JunctionGeometry, node: NodeGeometry, approach: EdgeGeometry): number {

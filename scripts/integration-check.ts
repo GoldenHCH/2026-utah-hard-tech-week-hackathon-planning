@@ -9,6 +9,8 @@ import { RideSimulation } from '../src/integration/ride-simulation';
 import { RobotaxiTrafficLink } from '../src/integration/traffic-link';
 import { roadLocationAtNode } from '../src/integration/world-to-road-graph';
 import { createTrafficSystem } from '../src/simulation/traffic';
+import { buildJunctionGeometry, holdClearance, holdClearanceMetres, holdRearDistance } from '../src/simulation/traffic/junctions';
+import { buildRoadNetwork } from '../src/simulation/traffic/lanes';
 import type { CrossingZone, ExternalVehicle, NpcVehicleState, SignalHeadState, TrafficSystem } from '../src/simulation/traffic';
 import type { Point, WorldData, WorldEdge } from '../src/simulation/types';
 import { World } from '../src/simulation/world';
@@ -1116,6 +1118,42 @@ function checkYieldRelease(world: World): void {
   );
 }
 
+function checkStopLineSetbacks(world: World): void {
+  const network = buildRoadNetwork(world);
+  const geometry = buildJunctionGeometry(network);
+  const worse: string[] = [];
+  const compromises: string[] = [];
+  let setBack = 0;
+
+  for (const edge of network.edges) {
+    const setback = geometry.holdSetback[edge.index] ?? 0;
+
+    if (setback <= 0 && !geometry.junction[edge.toIndex]) {
+      continue;
+    }
+
+    const line = edge.length - (geometry.endZone[edge.index] ?? 0);
+    const unset = holdClearance(geometry, edge, holdRearDistance(line));
+    const held = holdClearance(geometry, edge, holdRearDistance(line - setback));
+
+    if (setback > 0) {
+      setBack += 1;
+    }
+
+    if (held.upstream < Math.min(holdClearanceMetres, unset.upstream) - 1e-6 || Math.min(held.downstream, held.upstream) < Math.min(unset.downstream, unset.upstream) - 1e-6) {
+      worse.push(`edge ${edge.id} (${setback.toFixed(2)} m: downstream ${unset.downstream.toFixed(2)} -> ${held.downstream.toFixed(2)}, upstream ${unset.upstream.toFixed(2)} -> ${held.upstream.toFixed(2)})`);
+    } else if (unset.downstream < holdClearanceMetres && held.downstream < holdClearanceMetres) {
+      compromises.push(`${edge.id}`);
+    }
+  }
+
+  record(
+    'stop-line setbacks never trade clearance at the upstream junction',
+    worse.length === 0 && setBack > 0,
+    `${setBack} approaches set back; ${worse.length === 0 ? 'none' : worse.join('; ')} lose upstream or minimum clearance; approaches still under ${holdClearanceMetres} m downstream (stop line too close to the edge start, or the upstream junction already tighter): ${compromises.join(', ') || 'none'}`,
+  );
+}
+
 function checkOffEdgeStopSign(world: World): void {
   const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
   const query = { edgeIds: [offEdgeStop.edgeId], edgeId: offEdgeStop.edgeId, distanceAlongEdge: offEdgeStop.distance, laneOffsetMeters: offEdgeStop.laneOffset, horizonMeters: 90 };
@@ -1201,6 +1239,7 @@ function main(): void {
   runs.push(runMutualWaitCase(world));
   checkOffEdgeStopSign(world);
   checkCrossingObstacles(world);
+  checkStopLineSetbacks(world);
   checkYieldRelease(world);
   checkPredictionPhaseSweep(world);
 
