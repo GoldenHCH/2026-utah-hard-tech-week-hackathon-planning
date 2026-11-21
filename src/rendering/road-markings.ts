@@ -70,17 +70,7 @@ const ZONE_CLEARANCE_STEP_METRES = 0.25;
 const WHITE_MARKING_COLOR = new Color(0xc9c9bf);
 const YELLOW_MARKING_COLOR = new Color(0xd9a821);
 
-const markingNetworkByWorld = new WeakMap<WorldData, IMarkingNetwork>();
-
-function markingNetworkFor(world: WorldData): IMarkingNetwork {
-  const cached = markingNetworkByWorld.get(world);
-
-  if (cached) {
-    return cached;
-  }
-
-  const startMark = `${ROAD_MARKINGS_MEASURE_NAME}-start`;
-  performance.mark(startMark);
+function buildMarkingNetwork(world: WorldData): IMarkingNetwork {
   const network = buildRoadNetwork(new World(world));
   const signals = buildSignalSystem(
     network,
@@ -89,12 +79,8 @@ function markingNetworkFor(world: WorldData): IMarkingNetwork {
     SIGNAL_YELLOW_SECONDS,
     world.edges.map((edge) => edge.name),
   );
-  performance.measure(ROAD_MARKINGS_MEASURE_NAME, startMark);
-  performance.clearMarks(startMark);
-  const built = { network, signals };
-  markingNetworkByWorld.set(world, built);
 
-  return built;
+  return { network, signals };
 }
 
 function centreMarkingRule(oneWay: boolean, laneCount: number, width: number, highway: HighwayType): CentreMarkingRule {
@@ -515,7 +501,9 @@ function isDrawnRoad(network: RoadNetwork, edge: EdgeGeometry): boolean {
 }
 
 export function buildRoadMarkings(world: WorldData): IRoadMarkings {
-  const { network, signals } = markingNetworkFor(world);
+  const startMark = `${ROAD_MARKINGS_MEASURE_NAME}-start`;
+  performance.mark(startMark);
+  const { network, signals } = buildMarkingNetwork(world);
   const laneDashes = new TriangleBuffers();
   const centreLines = new TriangleBuffers();
   const stopBars = new TriangleBuffers();
@@ -554,8 +542,12 @@ export function buildRoadMarkings(world: WorldData): IRoadMarkings {
     stopBars: combined.append(stopBars),
   };
 
+  const geometry = combined.toGeometry();
+  performance.measure(ROAD_MARKINGS_MEASURE_NAME, startMark);
+  performance.clearMarks(startMark);
+
   return {
-    geometry: combined.toGeometry(),
+    geometry,
     ranges,
     triangleCount: combined.triangleCount,
     vertexCount: combined.vertexCount,

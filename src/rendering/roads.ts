@@ -3,6 +3,7 @@ import type { BufferGeometry } from 'three';
 import type { HighwayType, Point, WorldData, WorldEdge } from '../simulation/types';
 import { sceneXFromWorld, sceneZFromWorld } from './coordinates';
 import { buildRoadMarkings } from './road-markings';
+import type { IRoadMarkings } from './road-markings';
 import { GROUND_LAYER_RENDER_ORDER } from './scene';
 import { TriangleBuffers } from './triangle-buffers';
 
@@ -115,7 +116,7 @@ function createFlatLayerMesh(geometry: BufferGeometry, layerIndex: number, name:
   return mesh;
 }
 
-export function createRoadNetwork(world: WorldData): Group {
+export function createRoadNetwork(world: WorldData, markings: IRoadMarkings = buildRoadMarkings(world)): Group {
   const surfaceBuffersByRank = new Map<number, TriangleBuffers>();
   const junctionByNode = new Map<number, { halfWidth: number; highway: HighwayType }>();
 
@@ -176,8 +177,6 @@ export function createRoadNetwork(world: WorldData): Group {
     }
     roadGroup.add(createFlatLayerMesh(buffers.toGeometry(), layerIndex, `road-surface-${rank}`));
   });
-
-  const markings = buildRoadMarkings(world);
 
   if (markings.vertexCount > 0) {
     roadGroup.add(createFlatLayerMesh(markings.geometry, ranks.length, 'lane-markings'));
