@@ -75,6 +75,7 @@ interface ISweptTarget {
 
 interface ISweepTruth {
   firstOverlapMeters: number;
+  firstWithinMarginMeters: number;
   minimumGapMeters: number;
 }
 
@@ -121,6 +122,7 @@ const phantomCrossLaneOffsets = [3.5, 7];
 const crossingObstacleCase = { inEdge: 1469, outEdge: 1471, approachMeters: 60, offsetsMeters: [2.5, 3.0, 3.3], anglesDegrees: [60, 90], extraSeconds: 90 };
 const crossingObstacleId = 'stalled-crossing-car';
 const laneMismatchObstacle = { inEdge: 1154, outEdge: 650, approachMeters: 60, intoExitMeters: 4, extraSeconds: 90 };
+const sweptBack = { laneChangeMinMeters: 3, alongsideBehindMeters: 0.25, alongsideSearchMeters: 3, alongsideStepMeters: 0.1, withinMarginMeters: 0.1, uTurnInEdge: 1413, uTurnOutEdge: 1414, uTurnApproachMeters: 15, uTurnSearchMeters: 40, tailgateGapMeters: 0.2, id: 'beside-or-behind' };
 const exitRoom = { inEdge: 383, outEdge: 392, approachMeters: 40, exitMeters: 40, roomPastZoneMeters: 8, noRoomPastZoneMeters: 4, id: 'slow-exit-lead' };
 const stopLineClearance = {
   marginMeters: 0.3,
@@ -1091,10 +1093,11 @@ function nearestPathIndex(path: IDrivablePath, x: number, y: number): number {
 function sweptTruth(path: IDrivablePath, startIndex: number, obstacle: IBox): ISweepTruth {
   const start = path.points[startIndex];
   let firstOverlapMeters = Number.POSITIVE_INFINITY;
+  let firstWithinMarginMeters = Number.POSITIVE_INFINITY;
   let minimumGapMeters = Number.POSITIVE_INFINITY;
 
   if (!start) {
-    return { firstOverlapMeters, minimumGapMeters };
+    return { firstOverlapMeters, firstWithinMarginMeters, minimumGapMeters };
   }
 
   for (let index = startIndex; index + 1 < path.points.length; index += 1) {
@@ -1118,10 +1121,14 @@ function sweptTruth(path: IDrivablePath, startIndex: number, obstacle: IBox): IS
       if (gap < 0 && !Number.isFinite(firstOverlapMeters)) {
         firstOverlapMeters = from.distanceAlongPath + along - start.distanceAlongPath;
       }
+
+      if (gap < sweptObstacle.marginMeters && !Number.isFinite(firstWithinMarginMeters)) {
+        firstWithinMarginMeters = from.distanceAlongPath + along - start.distanceAlongPath;
+      }
     }
   }
 
-  return { firstOverlapMeters, minimumGapMeters };
+  return { firstOverlapMeters, firstWithinMarginMeters, minimumGapMeters };
 }
 
 function sweptTargets(world: World): ISweptTarget[] {
@@ -1235,6 +1242,170 @@ function checkExitRoomOnTurn(world: World): void {
     'a slow lead just past a turn holds the robotaxi at the line only when its body cannot clear the box',
     room.lead && noRoom.lead && room.hold === 'none' && noRoom.hold === 'lead',
     `${exitRoom.inEdge}->${exitRoom.outEdge} right turn on the driver's own path, stopped car on the exit lane with its rear ${exitRoom.roomPastZoneMeters} m past the ${room.startZone.toFixed(1)} m box exit (robotaxi fits behind it): box hold ${room.hold}${room.lead ? '' : ', not seen as a lead'}; rear ${exitRoom.noRoomPastZoneMeters} m past (robotaxi would stop inside the box): box hold ${noRoom.hold}${noRoom.lead ? '' : ', not seen as a lead'}`,
+  );
+}
+
+function senseSweptLead(world: World, path: IDrivablePath, route: string[], lanePlans: IEdgeLanePlan[], startIndex: number, obstacleBox: IBox): number {
+  const start = path.points[startIndex];
+
+  if (!start) {
+    return Number.NaN;
+  }
+
+  const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
+  const link = new RobotaxiTrafficLink(world, traffic);
+  const vehicle: IVehicleState = { x: start.x, y: start.y, heading: start.heading, speed: 0, steeringAngle: 0 };
+
+  for (let index = 0; index <= startIndex; index += 5) {
+    const along = path.points[index];
+
+    if (along) {
+      link.sense({ x: along.x, y: along.y, heading: along.heading, speed: 0, steeringAngle: 0 }, route, lanePlans, path);
+    }
+  }
+
+  const obstacle: ExternalVehicle = {
+    id: sweptBack.id,
+    x: obstacleBox.x - Math.cos(obstacleBox.heading) * npcCentreAheadMeters,
+    y: obstacleBox.y - Math.sin(obstacleBox.heading) * npcCentreAheadMeters,
+    heading: obstacleBox.heading,
+    speed: 0,
+    length: 2 * obstacleBox.halfLength,
+    width: 2 * obstacleBox.halfWidth,
+  };
+  traffic.step(0.1, [link.externalVehicle(vehicle), obstacle]);
+  const lead = link.sense(vehicle, route, lanePlans, path)?.lead ?? null;
+
+  return lead ? lead.distanceMeters - defaultTrafficGovernorParameters.leadBodyLengthMeters - sweptObstacle.marginMeters : Number.POSITIVE_INFINITY;
+}
+
+function behindCentre(point: { x: number; y: number; heading: number }, box: IBox): number {
+  const centreX = point.x + Math.cos(point.heading) * robotaxiCentreAheadMeters;
+  const centreY = point.y + Math.sin(point.heading) * robotaxiCentreAheadMeters;
+
+  return (box.x - centreX) * Math.cos(point.heading) + (box.y - centreY) * Math.sin(point.heading);
+}
+
+function checkSweptBackObstacles(world: World): void {
+  const graph = buildRoadGraph(world);
+  const outcomes: string[] = [];
+  const failures: string[] = [];
+  const judge = (label: string, path: IDrivablePath, route: string[], lanePlans: IEdgeLanePlan[], startIndex: number, box: IBox, shouldLead: boolean): void => {
+    const start = path.points[startIndex];
+
+    if (!start) {
+      failures.push(`${label}: no start point`);
+
+      return;
+    }
+
+    const truth = sweptTruth(path, startIndex, box);
+    const triggeredAt = senseSweptLead(world, path, route, lanePlans, startIndex, box);
+    const offset = behindCentre(start, box);
+    const reported = Number.isFinite(triggeredAt) ? `reported at ${triggeredAt.toFixed(2)} m` : 'not reported';
+    const reachedAt = Number.isFinite(truth.firstOverlapMeters) ? truth.firstOverlapMeters : truth.firstWithinMarginMeters;
+    const swept = Number.isFinite(truth.firstOverlapMeters)
+      ? `swept body overlaps after ${truth.firstOverlapMeters.toFixed(2)} m`
+      : `swept body comes within ${truth.minimumGapMeters.toFixed(2)} m after ${truth.firstWithinMarginMeters.toFixed(2)} m`;
+    outcomes.push(`${label}: centre ${(-offset).toFixed(2)} m behind the robotaxi's centre, ${shouldLead ? swept : `swept body ${truth.minimumGapMeters.toFixed(2)} m clear`}, ${reported}`);
+
+    if (shouldLead && (offset >= 0 || !Number.isFinite(reachedAt) || !(triggeredAt <= reachedAt + sweptObstacle.reportSlackMeters))) {
+      failures.push(label);
+    }
+
+    if (!shouldLead && Number.isFinite(triggeredAt)) {
+      failures.push(label);
+    }
+  };
+
+  const demoTrip = planTrip(graph, roadLocationAtNode(world, world.landmark('airport').nodeId, 8), roadLocationAtNode(world, world.landmark('venue').nodeId, 8));
+
+  if (demoTrip.kind === 'found') {
+    const demo = buildTripLanePath(graph, demoTrip);
+    const changing = demo.lanePlans.find((lanePlan) => laneChangeWindows(lanePlan).some((window) => Math.abs(laneOffsetAt(lanePlan, window.toDistanceMeters) - laneOffsetAt(lanePlan, window.fromDistanceMeters)) >= sweptBack.laneChangeMinMeters));
+    const window = changing ? laneChangeWindows(changing).find((candidate) => Math.abs(laneOffsetAt(changing, candidate.toDistanceMeters) - laneOffsetAt(changing, candidate.fromDistanceMeters)) >= sweptBack.laneChangeMinMeters) : undefined;
+    const edge = changing ? world.edgeById(Number(changing.edgeId)) : undefined;
+    let chosen: { index: number; box: IBox } | null = null;
+
+    for (let index = 0; changing && window && edge && !chosen && index < demo.path.points.length; index += 1) {
+      const point = demo.path.points[index];
+
+      if (!point) {
+        continue;
+      }
+
+      const centreX = point.x + Math.cos(point.heading) * robotaxiCentreAheadMeters;
+      const centreY = point.y + Math.sin(point.heading) * robotaxiCentreAheadMeters;
+      const along = projectDistance(edge.points, centreX, centreY);
+
+      if (along < window.fromDistanceMeters || along > window.toDistanceMeters || projectLateral(edge.points, centreX, centreY) > edge.width) {
+        continue;
+      }
+
+      for (let back = 0; !chosen && back <= sweptBack.alongsideSearchMeters; back += sweptBack.alongsideStepMeters) {
+        const pose = poseAlong(edge, along - back, laneOffsetAt(changing, window.toDistanceMeters));
+        const box: IBox = { x: pose.x, y: pose.y, heading: pose.heading, halfLength: halfLengthMeters, halfWidth: halfWidthMeters };
+        const startGap = boxSeparation(bodyBox(point.x, point.y, point.heading, robotaxiCentreAheadMeters), box);
+
+        if (
+          behindCentre(point, box) <= -sweptBack.alongsideBehindMeters &&
+          startGap >= sweptObstacle.marginMeters + sweptObstacle.clearSlackMeters &&
+          sweptTruth(demo.path, index, box).minimumGapMeters < sweptObstacle.marginMeters - sweptBack.withinMarginMeters
+        ) {
+          chosen = { index, box };
+        }
+      }
+    }
+
+    if (chosen && changing) {
+      judge(`car just behind in the target lane of the lane change on edge ${changing.edgeId}`, demo.path, demoTrip.edgeIds, demo.lanePlans, chosen.index, chosen.box, true);
+    } else {
+      failures.push('no lane change with a car alongside to test');
+    }
+  }
+
+  const inEdge = world.edgeById(sweptBack.uTurnInEdge);
+  const outEdge = world.edgeById(sweptBack.uTurnOutEdge);
+  const uTurnTrip = planTrip(
+    graph,
+    { edgeId: String(inEdge.id), distanceAlongEdgeMeters: inEdge.length - sweptBack.uTurnApproachMeters },
+    { edgeId: String(outEdge.id), distanceAlongEdgeMeters: outEdge.length - 1 },
+  );
+
+  if (uTurnTrip.kind === 'found' && uTurnTrip.edgeIds.length === 2) {
+    const uTurn = buildTripLanePath(graph, uTurnTrip);
+    const start = uTurn.path.points[0];
+    const outPlan = uTurn.lanePlans.find((lanePlan) => lanePlan.edgeId === String(outEdge.id));
+
+    if (start && outPlan) {
+      let beside: IBox | null = null;
+
+      for (let distance = 0; !beside && distance < sweptBack.uTurnSearchMeters; distance += sweptObstacle.resampleMeters) {
+        const pose = poseAlong(outEdge, distance, laneOffsetAt(outPlan, distance));
+        const box: IBox = { x: pose.x, y: pose.y, heading: pose.heading, halfLength: halfLengthMeters, halfWidth: halfWidthMeters };
+
+        if (behindCentre(start, box) <= -sweptBack.alongsideBehindMeters) {
+          beside = box;
+        }
+      }
+
+      if (beside) {
+        judge(`car on the far side of the ${inEdge.id}->${outEdge.id} U-turn, level with the robotaxi`, uTurn.path, uTurnTrip.edgeIds, uTurn.lanePlans, 0, beside, true);
+      }
+
+      const back = start.heading + Math.PI;
+      const tailX = start.x + Math.cos(back) * (robotaxiRearMeters + sweptBack.tailgateGapMeters + npcFrontMeters - npcCentreAheadMeters);
+      const tailY = start.y + Math.sin(back) * (robotaxiRearMeters + sweptBack.tailgateGapMeters + npcFrontMeters - npcCentreAheadMeters);
+      judge(`car ${sweptBack.tailgateGapMeters} m behind the rear bumper before the U-turn`, uTurn.path, uTurnTrip.edgeIds, uTurn.lanePlans, 0, { x: tailX, y: tailY, heading: start.heading, halfLength: halfLengthMeters, halfWidth: halfWidthMeters }, false);
+    }
+  } else {
+    failures.push(`${sweptBack.uTurnInEdge}->${sweptBack.uTurnOutEdge} is not planned as a U-turn`);
+  }
+
+  record(
+    'look-ahead: a car beside or behind the robotaxi is a lead when the planned path sweeps over it',
+    failures.length === 0 && outcomes.length === 3,
+    `${outcomes.join('; ')}${failures.length === 0 ? '' : `; FAILURES: ${failures.join('; ')}`}`,
   );
 }
 
@@ -2230,6 +2401,7 @@ function main(): void {
   checkOffEdgeStopSign(world);
   checkCrossingObstacles(world);
   checkSweptObstacles(world);
+  checkSweptBackObstacles(world);
   checkLaneMismatchObstacle(world);
   checkExitRoomOnTurn(world);
   checkExceptionWaits(world, checkStopLineClearance(world));

@@ -201,6 +201,7 @@ const routePathCapacity = 1024;
 const routePathStepMetres = 0.5;
 const obstacleReachSlackMetres = 12;
 const sweptCentreStretch = 2;
+const sameVehicleMetres = 0.5;
 const npcBody: VehicleBody = { centreAheadMeters: centreOffsetMetres, lengthMeters: 2 * bodyHalfLengthMetres, widthMeters: 2 * bodyHalfWidthMetres };
 
 export class TrafficSystem {
@@ -2840,15 +2841,19 @@ export class TrafficSystem {
     const ahead = body.centreAheadMeters;
     const startX = path.x + Math.cos(path.heading) * ahead;
     const startY = path.y + Math.sin(path.heading) * ahead;
+    const relative = heading - path.heading;
 
-    if ((cx - startX) * Math.cos(path.heading) + (cy - startY) * Math.sin(path.heading) <= 0) {
+    if (Math.hypot(cx - startX, cy - startY) < sameVehicleMetres && Math.abs(wrapAngle(relative)) < crossingHeadingRadians) {
       return Number.POSITIVE_INFINITY;
     }
 
+    const along = (cx - startX) * Math.cos(path.heading) + (cy - startY) * Math.sin(path.heading);
+    const forwardReach = Math.abs(halfLength * Math.cos(relative)) + Math.abs(halfWidth * Math.sin(relative));
     const clearance = Math.hypot(ourHalfLength, ourHalfWidth) + Math.hypot(halfLength, halfWidth) + obstacleMarginMetres;
     const startGap = this._pathGap(path, -1, body, cx, cy, heading, halfLength, halfWidth);
+    let counting = along + forwardReach >= -ourHalfLength || startGap >= obstacleMarginMetres;
 
-    if (startGap < obstacleMarginMetres) {
+    if (counting && startGap < obstacleMarginMetres) {
       this._contactHeading = path.heading;
 
       return 0;
@@ -2872,6 +2877,7 @@ export class TrafficSystem {
       const spare = Math.hypot(centreX - cx, centreY - cy) - clearance;
 
       if (spare > 0) {
+        counting = true;
         const skipTo = travel + spare / sweptCentreStretch;
         previousIndex = index;
         previousTravel = travel;
@@ -2888,8 +2894,9 @@ export class TrafficSystem {
       }
 
       const gap = boxGap(centreX, centreY, pointHeading, ourHalfLength, ourHalfWidth, cx, cy, heading, halfLength, halfWidth);
+      counting = counting || gap >= obstacleMarginMetres;
 
-      if (gap < obstacleMarginMetres) {
+      if (counting && gap < obstacleMarginMetres) {
         const before = Number.isNaN(previousGap) ? this._pathGap(path, previousIndex, body, cx, cy, heading, halfLength, halfWidth) : previousGap;
         const share = before - gap > 1e-9 ? Math.min(1, Math.max(0, (before - obstacleMarginMetres) / (before - gap))) : 1;
         this._contactHeading = pointHeading;
