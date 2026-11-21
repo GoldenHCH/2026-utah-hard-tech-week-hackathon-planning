@@ -101,6 +101,7 @@ const phantomMaxLeadHoldSeconds = 5;
 const phantomCrossLaneOffsets = [3.5, 7];
 const crossingObstacleCase = { inEdge: 1469, outEdge: 1471, approachMeters: 60, offsetsMeters: [2.5, 3.0, 3.3], anglesDegrees: [60, 90], extraSeconds: 90 };
 const crossingObstacleId = 'stalled-crossing-car';
+const narrowRoad = { approachEdge: 377, narrowEdge: 374, oncomingEdge: 375, feederEdge: 373, vehicleCount: 4, pickupBeforeEndMeters: 40, feederDistanceMeters: 30, everySeconds: 6, streamSeconds: 150, maxWaitSeconds: 60 };
 const wrongWay = { edgesToTest: 20, clearOfEndsMeters: 30, farRouteEdgeId: 0 };
 const predictionSweep = { idleSeconds: [0, 22.5, 30, 52.5] };
 const yieldRelease = { lineMeters: 20, limitSeconds: 120, stepSeconds: 0.02, interruptAfterReleaseSeconds: 0.5, interruptSeconds: 15 };
@@ -1155,6 +1156,78 @@ function checkStopLineSetbacks(world: World): void {
   );
 }
 
+function runNarrowRoad(world: World): IRunStats {
+  const label = 'narrow road Canyon Road';
+  const simulation = createSimulation(world, null, narrowRoad.vehicleCount);
+  const monitor = new RunMonitor(world, simulation, label);
+  const traffic = simulation.getTraffic();
+  const approach = world.edgeById(narrowRoad.approachEdge);
+  const narrow = world.edgeById(narrowRoad.narrowEdge);
+  const destination = world.outgoingEdges(narrow.to).find((edge) => edge.id !== narrowRoad.oncomingEdge && edge.length > 30);
+  const decision = destination
+    ? simulation.requestRide(
+        { edgeId: String(approach.id), distanceAlongEdgeMeters: approach.length - narrowRoad.pickupBeforeEndMeters },
+        { edgeId: String(destination.id), distanceAlongEdgeMeters: 20 },
+      )
+    : null;
+  const stepLimit = Math.round(rideTimeLimitSeconds / physicsStepSeconds);
+  let streamStartedAt: number | null = null;
+  let nextPlacementAt = 0;
+  let placed = 0;
+  let nextVehicle = 0;
+  let stoppedSince: number | null = null;
+  let longestWait = 0;
+  let crossed = false;
+  let holdsAtStart = 0;
+
+  while (traffic && decision?.accepted && simulation.getSnapshot().state !== 'TRIP_COMPLETED' && monitor.getStats().steps < stepLimit) {
+    monitor.step();
+    const snapshot = simulation.getSnapshot();
+
+    if (snapshot.state !== 'DRIVING_TO_DESTINATION') {
+      continue;
+    }
+
+    const now = snapshot.window.nowSeconds;
+
+    if (streamStartedAt === null) {
+      streamStartedAt = now;
+      holdsAtStart = traffic.metrics().narrowRoadHoldCount;
+      placed += traffic.placeVehicle(nextVehicle, narrowRoad.oncomingEdge, 5, world.outgoingEdges(narrow.from).find((edge) => edge.id !== narrowRoad.narrowEdge)?.id ?? -1) ? 1 : 0;
+      nextVehicle += 1;
+      nextPlacementAt = now + narrowRoad.everySeconds;
+    }
+
+    if (now >= nextPlacementAt && now - streamStartedAt < narrowRoad.streamSeconds) {
+      if (traffic.placeVehicle(nextVehicle % narrowRoad.vehicleCount, narrowRoad.feederEdge, narrowRoad.feederDistanceMeters, narrowRoad.oncomingEdge)) {
+        placed += 1;
+        nextVehicle += 1;
+      }
+
+      nextPlacementAt = now + narrowRoad.everySeconds;
+    }
+
+    const projection = simulation.getTrafficLink()?.getLastProjection();
+    crossed = crossed || projection?.edgeId === narrowRoad.narrowEdge;
+
+    if (projection?.edgeId === narrowRoad.approachEdge && snapshot.car.speed < realStopSpeedMps) {
+      stoppedSince ??= now;
+      longestWait = Math.max(longestWait, now - stoppedSince);
+    } else {
+      stoppedSince = null;
+    }
+  }
+
+  const holds = (traffic?.metrics().narrowRoadHoldCount ?? 0) - holdsAtStart;
+  record(
+    `${label}: robotaxi waiting at one end gets the road before cars that arrive later`,
+    crossed && simulation.getSnapshot().state === 'TRIP_COMPLETED' && longestWait < narrowRoad.maxWaitSeconds && holds > 0,
+    `${placed} cars sent onto the 3.5 m road from the far end every ${narrowRoad.everySeconds} s for ${narrowRoad.streamSeconds} s: robotaxi waited ${longestWait.toFixed(1)} s at the ${approach.name} end (limit ${narrowRoad.maxWaitSeconds} s), ${holds} NPC holds for it, crossed ${crossed ? 'yes' : 'no'}, state ${simulation.getSnapshot().state}`,
+  );
+
+  return monitor.getStats();
+}
+
 function checkWrongWayPlacement(world: World): void {
   const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
   const link = new RobotaxiTrafficLink(world, traffic);
@@ -1296,6 +1369,7 @@ function main(): void {
   const holdRuns = [...runs, runBrowserPacedDemo(world, neural, 'demo browser-paced neural')];
   runs.push(...phantomCrossLaneOffsets.map((offset) => runPhantomJunction(world, offset)));
   runs.push(runMutualWaitCase(world));
+  runs.push(runNarrowRoad(world));
   checkOffEdgeStopSign(world);
   checkCrossingObstacles(world);
   checkStopLineSetbacks(world);

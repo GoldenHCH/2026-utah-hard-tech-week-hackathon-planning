@@ -100,6 +100,8 @@ export interface TrafficMetrics {
   deadEndRespawnCount: number;
   redLightEntryCount: number;
   emergencyBrakeCount: number;
+  externalDeadlockRespawnCount: number;
+  narrowRoadHoldCount: number;
 }
 
 export interface CrossingZoneEntry {
