@@ -1,11 +1,22 @@
 import type { IRoadGraph, ITripFound } from './types';
 
+export type ApproachControlKind = 'signals' | 'stop' | 'yield' | 'none';
+
+export type ApproachControlLookup = (edgeId: string) => ApproachControlKind;
+
 export interface ISignalDelayParameters {
   cycleSeconds: number;
   yellowSeconds: number;
   allRedSeconds: number;
   phases: number;
-  stopDelaySeconds: number;
+  stopLossSeconds: number;
+  stopSignDelaySeconds: number;
+  confidenceZ: number;
+}
+
+export interface ISignalDelayStatistics {
+  meanSeconds: number;
+  deviationSeconds: number;
 }
 
 export const defaultSignalDelayParameters: Readonly<ISignalDelayParameters> = {
@@ -13,16 +24,31 @@ export const defaultSignalDelayParameters: Readonly<ISignalDelayParameters> = {
   yellowSeconds: 3,
   allRedSeconds: 1,
   phases: 2,
-  stopDelaySeconds: 2,
+  stopLossSeconds: 6,
+  stopSignDelaySeconds: 6,
+  confidenceZ: 1.28,
 };
+
+export function signalDelayStatistics(parameters: Readonly<ISignalDelayParameters> = defaultSignalDelayParameters): ISignalDelayStatistics {
+  const greenSeconds = parameters.cycleSeconds / parameters.phases - parameters.yellowSeconds - parameters.allRedSeconds;
+  const redSeconds = parameters.cycleSeconds - greenSeconds;
+  const stopChance = redSeconds / parameters.cycleSeconds;
+  const loss = parameters.stopLossSeconds;
+  const meanSeconds = stopChance * (redSeconds / 2 + loss);
+  const meanSquare = stopChance * ((redSeconds * redSeconds) / 3 + redSeconds * loss + loss * loss);
+
+  return { meanSeconds, deviationSeconds: Math.sqrt(Math.max(0, meanSquare - meanSeconds * meanSeconds)) };
+}
 
 export function predictSignalDelaySeconds(
   graph: IRoadGraph,
   trip: ITripFound,
+  controlAt: ApproachControlLookup,
   parameters: Readonly<ISignalDelayParameters> = defaultSignalDelayParameters,
 ): number {
   const edgesById = new Map(graph.edges.map((edge) => [edge.id, edge]));
-  const passedNodeIds = new Set<string>();
+  let lights = 0;
+  let stopSigns = 0;
 
   for (const [index, edgeId] of trip.edgeIds.entries()) {
     const edge = edgesById.get(edgeId);
@@ -36,27 +62,20 @@ export function predictSignalDelaySeconds(
     const endDistance = isLastEdge ? trip.endDistanceMeters : edge.lengthMeters;
     const crossesEnd = isLastEdge ? endDistance > edge.lengthMeters : endDistance >= edge.lengthMeters;
 
-    if (startDistance < edge.lengthMeters && crossesEnd) {
-      passedNodeIds.add(edge.to);
-    }
-  }
-
-  const greenSeconds = parameters.cycleSeconds / parameters.phases - parameters.yellowSeconds - parameters.allRedSeconds;
-  const redShare = 1 - greenSeconds / parameters.cycleSeconds;
-  const signalDelaySeconds = 0.5 * redShare * parameters.cycleSeconds;
-  let delaySeconds = 0;
-
-  for (const node of graph.nodes) {
-    if (!passedNodeIds.has(node.id)) {
+    if (startDistance >= edge.lengthMeters || !crossesEnd) {
       continue;
     }
 
-    if (node.control?.kind === 'signals') {
-      delaySeconds += signalDelaySeconds;
-    } else if (node.control?.kind === 'stop') {
-      delaySeconds += parameters.stopDelaySeconds;
+    const control = controlAt(edgeId);
+
+    if (control === 'signals') {
+      lights += 1;
+    } else if (control === 'stop') {
+      stopSigns += 1;
     }
   }
 
-  return delaySeconds;
+  const statistics = signalDelayStatistics(parameters);
+
+  return lights * statistics.meanSeconds + parameters.confidenceZ * statistics.deviationSeconds * Math.sqrt(lights) + stopSigns * parameters.stopSignDelaySeconds;
 }

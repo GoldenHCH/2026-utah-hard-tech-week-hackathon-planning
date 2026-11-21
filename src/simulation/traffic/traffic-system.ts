@@ -356,6 +356,17 @@ export class TrafficSystem {
     return result;
   }
 
+  public approachControl(edgeId: number): ApproachKind {
+    const edge = this._edgeById(edgeId);
+    const control = edge ? this._signals.controls[edge.index] : undefined;
+
+    if (!edge || !control || !Number.isFinite(control.stopDistance) || !this._junctions.reserve[edge.toIndex]) {
+      return 'none';
+    }
+
+    return control.kind;
+  }
+
   public locate(x: number, y: number, heading: number): NetworkPlacement | null {
     const projection = projectOntoNetwork(this._network, x, y, heading, true) ?? projectOntoNetwork(this._network, x, y, heading, false);
     const edge = projection ? this._network.edges[projection.edgeIndex] : undefined;

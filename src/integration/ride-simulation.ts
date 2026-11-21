@@ -321,6 +321,7 @@ export class RideSimulation {
 
     const basePolicy = this.safeguardedPolicy?.policy ?? classicalPolicyDescriptor.policy;
     const trafficLink = this.trafficLink;
+    const traffic = this.traffic;
     this.governor = trafficLink
       ? createTrafficGovernor(
           basePolicy,
@@ -338,7 +339,7 @@ export class RideSimulation {
       boardingWaitSeconds: this.options.boardingWaitSeconds,
       returnBufferSeconds: this.options.returnBufferSeconds,
       controlPolicy: this.governor?.policy ?? basePolicy,
-      ...(trafficLink ? { predictExtraDelaySeconds: (trip: ITripFound) => predictSignalDelaySeconds(this.graph, trip) } : {}),
+      ...(traffic ? { predictExtraDelaySeconds: (trip: ITripFound) => predictSignalDelaySeconds(this.graph, trip, (edgeId) => traffic.approachControl(Number(edgeId))) } : {}),
     });
   }
 
