@@ -82,7 +82,10 @@ export interface LookAheadResult {
   stopReason: StopReason | null;
   leadVehicle: LookAheadLead | null;
   boxHoldDistance: number | null;
+  boxHoldReason: BoxHoldReason | null;
 }
+
+export type BoxHoldReason = 'lead' | 'red';
 
 export interface TrafficMetrics {
   stuckRespawnCount: number;

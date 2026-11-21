@@ -35,6 +35,7 @@ import type { Rng } from './rng';
 import { buildSignalSystem, phaseAt, readIntersectionHints } from './signals';
 import type { ApproachKind, SignalSystem } from './signals';
 import type {
+  BoxHoldReason,
   CrossingZone,
   ExternalRoutePlacement,
   ExternalVehicle,
@@ -76,6 +77,8 @@ interface TrackedExternal {
   deniedCrossings: Set<number>;
   routePlacement: ExternalRoutePlacement | null;
   pendingStop: PendingStop | null;
+  leadNpc: number;
+  leadNpcTime: number;
 }
 
 interface Gate {
@@ -92,6 +95,7 @@ interface Gate {
 interface Obstacle {
   distance: number;
   speed: number;
+  external: boolean;
 }
 
 interface Candidate {
@@ -156,6 +160,12 @@ const exitRoomSpeedMps = 2.5;
 const crossingHeadingRadians = Math.PI / 4;
 const junctionSlackMetres = 2;
 const stopSignReachMetres = 2;
+const oncomingPassMetres = 2.1;
+const oncomingHeadingRadians = (3 * Math.PI) / 4;
+const waitingOnExternalMetres = 15;
+const narrowRoadMetres = 4;
+const externalDeadlockSeconds = 20;
+const leadMemorySeconds = 0.5;
 
 export class TrafficSystem {
   private readonly _network: RoadNetwork;
@@ -175,6 +185,9 @@ export class TrafficSystem {
   private readonly _approachers: number[][];
   private _approacherNodes: number[] = [];
   private _gates: (Gate | null)[] = [];
+  private _waitingOnExternal: boolean[] = [];
+  private _externalDeadlockSeconds: number[] = [];
+  private _gateBlockedByExternal: boolean[] = [];
   private _rng: Rng;
   private _seed: number;
   private _npcs: NpcVehicle[];
@@ -277,7 +290,7 @@ export class TrafficSystem {
   }
 
   public lookAhead(query: LookAheadQuery): LookAheadResult {
-    const result: LookAheadResult = { stopLineDistance: null, stopReason: null, leadVehicle: null, boxHoldDistance: null };
+    const result: LookAheadResult = { stopLineDistance: null, stopReason: null, leadVehicle: null, boxHoldDistance: null, boxHoldReason: null };
     const originEdge = this._edgeById(query.edgeId);
 
     if (!originEdge) {
@@ -338,7 +351,7 @@ export class TrafficSystem {
 
     const entry = this._entryMovement(query, originEdge.index, originLane);
     result.leadVehicle = this._leadOnRoute(route, lanes, offsets, entry, query.distanceAlongEdge, horizon, origin, matched);
-    result.boxHoldDistance = this._boxHold(route, query.distanceAlongEdge, horizon, result.leadVehicle, matched?.speed ?? 0);
+    this._boxHold(result, route, query.distanceAlongEdge, horizon, matched?.speed ?? 0);
 
     return result;
   }
@@ -385,6 +398,8 @@ export class TrafficSystem {
       track.satisfiedNodes.clear();
       track.deniedCrossings.clear();
       track.pendingStop = null;
+      track.leadNpc = -1;
+      track.leadNpcTime = Number.NEGATIVE_INFINITY;
     }
 
     this._npcs = this._spawn();
@@ -411,6 +426,9 @@ export class TrafficSystem {
     this._crossingHolders = this._junctions.crossings.map(() => new Set<number>());
     this._crossingQueues = this._junctions.crossings.map(() => []);
     this._gates = this._npcs.map(() => null);
+    this._waitingOnExternal = this._npcs.map(() => false);
+    this._externalDeadlockSeconds = this._npcs.map(() => 0);
+    this._gateBlockedByExternal = this._npcs.map(() => false);
     this._writePoses();
     this._rebuildBuckets();
     this._projectExternals();
@@ -587,6 +605,7 @@ export class TrafficSystem {
 
   private _decide(): number[] {
     const holds = this._npcs.map(() => Number.POSITIVE_INFINITY);
+    this._gateBlockedByExternal = this._npcs.map(() => false);
     const order: number[] = [];
 
     for (let index = 0; index < this._npcs.length; index += 1) {
@@ -1008,6 +1027,8 @@ export class TrafficSystem {
       const external = this._externals[externalIndex];
 
       if (external && this._externalConflicts(external, nodeIndex, move, ourDistance, ourEdge)) {
+        this._gateBlockedByExternal[index] = true;
+
         return false;
       }
     }
@@ -1133,13 +1154,25 @@ export class TrafficSystem {
       }
     }
 
+    const npc = this._npcs[index];
+
     for (const external of this._externals) {
+      if (npc && this._queuedBehind(external, gate.edge, npc.distance)) {
+        continue;
+      }
+
       if (this._externalThreat(external, gate.node, gate.level, gate.high, move)) {
+        this._gateBlockedByExternal[index] = true;
+
         return true;
       }
     }
 
     return false;
+  }
+
+  private _queuedBehind(external: TrackedExternal, edgeIndex: number, distance: number): boolean {
+    return external.projected && external.edgeIndex === edgeIndex && external.distance < distance && external.speed < stoppedSpeedMps;
   }
 
   private _externalThreat(external: TrackedExternal, nodeIndex: number, ourLevel: number, ourHigh: boolean, move: Movement): boolean {
@@ -1249,14 +1282,14 @@ export class TrafficSystem {
     return true;
   }
 
-  private _firstOnLane(edgeIndex: number, lane: number, after: number, ignoreId: number): Obstacle | null {
+  private _firstOnLane(edgeIndex: number, lane: number, after: number, ignoreId: number, viewer?: NpcVehicle): Obstacle | null {
     let best: Obstacle | null = null;
 
     for (const otherIndex of this._buckets[edgeIndex * laneStride + lane] ?? []) {
       const other = this._npcs[otherIndex];
 
       if (other && other.id !== ignoreId && other.distance > after + 0.01) {
-        best = { distance: other.distance, speed: other.speed };
+        best = { distance: other.distance, speed: other.speed, external: false };
         break;
       }
     }
@@ -1267,9 +1300,10 @@ export class TrafficSystem {
         external.edgeIndex === edgeIndex &&
         external.laneIndex === lane &&
         external.distance > after + 0.01 &&
-        (!best || external.distance < best.distance)
+        (!best || external.distance < best.distance) &&
+        (!viewer || isAheadOf(viewer, external.cx, external.cy))
       ) {
-        best = { distance: external.distance, speed: external.speed };
+        best = { distance: external.distance, speed: external.speed, external: true };
       }
     }
 
@@ -1362,18 +1396,27 @@ export class TrafficSystem {
     }
 
     const leader = this._leaderAlong(npc, segments);
+    const obstacle = this._corridor(index, npc, segments, candidates);
+    this._waitingOnExternal[index] =
+      (leader !== null && leader.external && leader.distance < waitingOnExternalMetres) ||
+      (obstacle !== null && obstacle.external && obstacle.distance < waitingOnExternalMetres) ||
+      (Number.isFinite(hold) && this._gateBlockedByExternal[index] === true);
 
     if (leader) {
       acceleration = Math.min(acceleration, idmAcceleration(speed, desired, leader.distance - vehicleLengthMetres, leader.speed));
       cap = Math.min(cap, leader.distance - minimumRearAxleGapMetres);
     }
 
+    const narrowHold = this._externalOnNarrowRoadAhead(npc, segments);
+
+    if (narrowHold < hold) {
+      hold = narrowHold;
+    }
+
     if (Number.isFinite(hold) && hold >= -0.05) {
       acceleration = Math.min(acceleration, stopAcceleration(speed, hold, dt));
       cap = Math.min(cap, Math.max(0, hold));
     }
-
-    const obstacle = this._corridor(index, npc, segments, candidates);
 
     if (obstacle) {
       acceleration = Math.min(acceleration, idmAcceleration(speed, desired, obstacle.distance - 1, obstacle.speed));
@@ -1406,10 +1449,10 @@ export class TrafficSystem {
         return null;
       }
 
-      const first = this._firstOnLane(segment.edge, segment.lane, index === 0 ? npc.distance : -1, npc.id);
+      const first = this._firstOnLane(segment.edge, segment.lane, index === 0 ? npc.distance : -1, npc.id, index === 0 ? npc : undefined);
 
       if (first) {
-        return { distance: segment.base + first.distance, speed: first.speed };
+        return { distance: segment.base + first.distance, speed: first.speed, external: first.external };
       }
     }
 
@@ -1498,6 +1541,7 @@ export class TrafficSystem {
     }
 
     const limit = corridorRadius * corridorRadius;
+    const oncomingLimit = oncomingPassMetres * oncomingPassMetres;
     let segmentIndex = 0;
 
     for (let along = 0; along <= length; along += corridorStepMetres) {
@@ -1530,9 +1574,11 @@ export class TrafficSystem {
       for (const candidate of near) {
         const dx = candidate.x - px;
         const dy = candidate.y - py;
+        const relative = wrapAngle(candidate.heading - pose.heading);
+        const radiusSquared = candidate.npc < 0 && Math.abs(relative) > oncomingHeadingRadians ? oncomingLimit : limit;
 
-        if (dx * dx + dy * dy < limit) {
-          return { distance: along, speed: Math.max(0, candidate.speed * Math.cos(wrapAngle(candidate.heading - pose.heading))) };
+        if (dx * dx + dy * dy < radiusSquared) {
+          return { distance: along, speed: Math.max(0, candidate.speed * Math.cos(relative)), external: candidate.npc < 0 };
         }
       }
     }
@@ -1663,12 +1709,25 @@ export class TrafficSystem {
       }
 
       npc.stuckTime = npc.speed < stoppedSpeedMps ? npc.stuckTime + dt : 0;
+      const deadlocked = this._mutualWaitWithExternal(index, npc);
+      this._externalDeadlockSeconds[index] = deadlocked ? (this._externalDeadlockSeconds[index] ?? 0) + dt : 0;
 
-      if (npc.stuckTime >= stuckTimeoutSeconds) {
+      if (npc.stuckTime >= stuckTimeoutSeconds || (this._externalDeadlockSeconds[index] ?? 0) >= externalDeadlockSeconds) {
         this._stuckRespawnCount += 1;
+        this._externalDeadlockSeconds[index] = 0;
         this._respawn(npc);
       }
     }
+  }
+
+  private _mutualWaitWithExternal(index: number, npc: NpcVehicle): boolean {
+    if (npc.speed >= stoppedSpeedMps || this._waitingOnExternal[index] !== true) {
+      return false;
+    }
+
+    return this._externals.some(
+      (external) => external.leadNpc === index && this._time - external.leadNpcTime <= leadMemorySeconds && external.speed < stoppedSpeedMps,
+    );
   }
 
   private _respawn(npc: NpcVehicle): void {
@@ -1807,6 +1866,8 @@ export class TrafficSystem {
         deniedCrossings: new Set<number>(),
         routePlacement: null,
         pendingStop: null,
+        leadNpc: -1,
+        leadNpcTime: Number.NEGATIVE_INFINITY,
       };
 
       if (track.key === this._nextExternalKey) {
@@ -2075,7 +2136,9 @@ export class TrafficSystem {
       const owners = this._entryNpc[nodeIndex] ?? [];
 
       for (let entry = 0; entry < moves.length; entry += 1) {
-        if (this._entryConflicts(ours, owners[entry] ?? -1, moves[entry] ?? -1)) {
+        const owner = owners[entry] ?? -1;
+
+        if (!this._waitingOnUs(owner, ours) && this._entryConflicts(ours, owner, moves[entry] ?? -1)) {
           return true;
         }
       }
@@ -2092,7 +2155,7 @@ export class TrafficSystem {
         const other = this._npcs[otherIndex];
         const theirs = this._gates[otherIndex];
 
-        if (!other || !theirs || theirs.node !== nodeIndex || other.claimMove === theirs.move) {
+        if (!other || !theirs || theirs.node !== nodeIndex || other.claimMove === theirs.move || this._waitingOnUs(otherIndex, ours)) {
           continue;
         }
 
@@ -2119,18 +2182,14 @@ export class TrafficSystem {
     return false;
   }
 
-  private _boxHold(route: readonly number[], startDistance: number, horizon: number, lead: LookAheadResult['leadVehicle'], speed: number): number | null {
-    if (!lead || lead.speed > exitRoomSpeedMps) {
-      return null;
-    }
-
+  private _boxHold(result: LookAheadResult, route: readonly number[], startDistance: number, horizon: number, speed: number): void {
     let travelled = 0;
 
     for (let routeIndex = 0; routeIndex < route.length; routeIndex += 1) {
       const edge = this._network.edges[route[routeIndex] ?? -1];
 
-      if (!edge || travelled > horizon || travelled > lead.distance) {
-        return null;
+      if (!edge || travelled > horizon) {
+        return;
       }
 
       const fromDistance = routeIndex === 0 ? startDistance : 0;
@@ -2143,22 +2202,76 @@ export class TrafficSystem {
 
         if (holdAlong >= -0.25) {
           const exitStart = travelled + edge.length - fromDistance;
-          const need = (this._junctions.startZone[exit.index] ?? 0) + exitClearMetres + vehicleLengthMetres + 1;
+          const canStop = holdAlong <= 0.05 || (speed * speed) / (2 * holdAlong) <= releaseDecel;
+          const leadBlocks = this._leadBlocksExit(result.leadVehicle, holdAlong, exitStart, exit) || this._oncomingOnNarrowRoad(exit);
+          const reason: BoxHoldReason | null = !this._exitChainClear(exit) ? 'red' : leadBlocks ? 'lead' : null;
 
-          if (lead.distance <= holdAlong + 0.5 || lead.distance - exitStart >= need) {
-            return null;
+          if (reason && canStop) {
+            result.boxHoldDistance = Math.max(0, lineAlong);
+            result.boxHoldReason = reason;
           }
 
-          const canStop = holdAlong <= 0.05 || (speed * speed) / (2 * holdAlong) <= releaseDecel;
-
-          return canStop ? Math.max(0, lineAlong) : null;
+          return;
         }
       }
 
       travelled += Math.max(0, edge.length - fromDistance);
     }
+  }
 
-    return null;
+  private _oncomingOnNarrowRoad(exit: EdgeGeometry): boolean {
+    const opposite = exit.oppositeIndex;
+
+    if (opposite < 0 || exit.width >= narrowRoadMetres) {
+      return false;
+    }
+
+    return this._npcs.some((npc) => npc.edgeIndex === opposite);
+  }
+
+  private _externalOnNarrowRoadAhead(npc: NpcVehicle, segments: readonly Segment[]): number {
+    for (let index = 1; index < segments.length; index += 1) {
+      const segment = segments[index];
+      const previous = segments[index - 1];
+      const edge = segment ? this._network.edges[segment.edge] : undefined;
+
+      if (!segment || !previous || !edge || segment.base > gateLookMetres) {
+        return Number.POSITIVE_INFINITY;
+      }
+
+      if (edge.oppositeIndex < 0 || edge.width >= narrowRoadMetres || !this._externals.some((external) => external.projected && external.edgeIndex === edge.oppositeIndex)) {
+        continue;
+      }
+
+      const control = this._signals.controls[previous.edge];
+      const hold = control && Number.isFinite(control.rearStopLimit) ? previous.base + control.rearStopLimit : segment.base - frontReachMetres;
+      const canStop = hold > 0.02 && (npc.speed * npc.speed) / (2 * hold) <= releaseDecel;
+
+      return canStop ? hold : Number.POSITIVE_INFINITY;
+    }
+
+    return Number.POSITIVE_INFINITY;
+  }
+
+  private _leadBlocksExit(lead: LookAheadResult['leadVehicle'], holdAlong: number, exitStart: number, exit: EdgeGeometry): boolean {
+    if (!lead || lead.speed > exitRoomSpeedMps || lead.distance <= holdAlong + 0.5) {
+      return false;
+    }
+
+    const need = (this._junctions.startZone[exit.index] ?? 0) + exitClearMetres + vehicleLengthMetres + 1;
+
+    return lead.distance - exitStart < need;
+  }
+
+  private _exitChainClear(exit: EdgeGeometry): boolean {
+    const control = this._signals.controls[exit.index];
+    const startZone = this._junctions.startZone[exit.index] ?? 0;
+
+    if (!control || !this._junctions.reserve[exit.toIndex] || control.rearStopLimit >= startZone + exitClearMetres) {
+      return true;
+    }
+
+    return control.kind !== 'signals' || this._signalPhase(exit.index) === 'green';
   }
 
   private _entryMovement(query: LookAheadQuery, edgeIndex: number, lane: number): Movement | undefined {
@@ -2226,6 +2339,16 @@ export class TrafficSystem {
     return movements.some((movement) => sweepNear(movement, x, y, stationaryFootprint));
   }
 
+  private _waitingOnUs(index: number, ours: Movement): boolean {
+    const npc = this._npcs[index];
+
+    if (!npc || this._waitingOnExternal[index] !== true || npc.speed >= stoppedSpeedMps) {
+      return false;
+    }
+
+    return !sweepNear(ours, npc.x + Math.cos(npc.heading) * centreOffsetMetres, npc.y + Math.sin(npc.heading) * centreOffsetMetres, stationaryFootprint);
+  }
+
   private _leadOnRoute(
     route: readonly number[],
     lanes: readonly number[],
@@ -2236,25 +2359,26 @@ export class TrafficSystem {
     origin: LanePoint,
     matched: TrackedExternal | undefined,
   ): LookAheadResult['leadVehicle'] {
-    const others: { x: number; y: number; heading: number; speed: number }[] = [];
+    const others: { x: number; y: number; heading: number; speed: number; npc: number }[] = [];
     const reach = horizon + 12;
 
-    for (const npc of this._npcs) {
+    this._npcs.forEach((npc, index) => {
       const x = npc.x + Math.cos(npc.heading) * centreOffsetMetres;
       const y = npc.y + Math.sin(npc.heading) * centreOffsetMetres;
 
       if (Math.abs(x - origin.x) <= reach && Math.abs(y - origin.y) <= reach) {
-        others.push({ x, y, heading: npc.heading, speed: npc.speed });
+        others.push({ x, y, heading: npc.heading, speed: npc.speed, npc: index });
       }
-    }
+    });
 
     for (const external of this._externals) {
       if (external !== matched && Math.abs(external.cx - origin.x) <= reach && Math.abs(external.cy - origin.y) <= reach) {
-        others.push({ x: external.cx, y: external.cy, heading: external.heading, speed: external.speed });
+        others.push({ x: external.cx, y: external.cy, heading: external.heading, speed: external.speed, npc: -1 });
       }
     }
 
     let best: LookAheadResult['leadVehicle'] = null;
+    let bestNpc = -1;
 
     for (const other of others) {
       let travelled = 0;
@@ -2281,6 +2405,7 @@ export class TrafficSystem {
 
           if (along > 0.2 && along <= horizon && (!best || along < best.distance)) {
             best = { distance: along, speed: Math.max(0, other.speed * Math.cos(relative)) };
+            bestNpc = other.npc;
           }
 
           break;
@@ -2288,6 +2413,11 @@ export class TrafficSystem {
 
         travelled += Math.max(0, edge.length - fromDistance);
       }
+    }
+
+    if (matched) {
+      matched.leadNpc = bestNpc;
+      matched.leadNpcTime = this._time;
     }
 
     return best;
@@ -2361,6 +2491,13 @@ export class TrafficSystem {
 
     return index === undefined ? undefined : this._network.edges[index];
   }
+}
+
+function isAheadOf(npc: NpcVehicle, x: number, y: number): boolean {
+  const centreX = npc.x + Math.cos(npc.heading) * centreOffsetMetres;
+  const centreY = npc.y + Math.sin(npc.heading) * centreOffsetMetres;
+
+  return (x - centreX) * Math.cos(npc.heading) + (y - centreY) * Math.sin(npc.heading) > 0;
 }
 
 function levelOf(kind: ApproachKind): number {

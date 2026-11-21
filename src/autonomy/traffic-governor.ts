@@ -12,7 +12,12 @@ export interface ITrafficSituation {
   stopDistanceMeters: number | null;
   stopReason: TrafficStopReason | null;
   lead: ITrafficLead | null;
-  boxHoldDistanceMeters: number | null;
+  boxHold: ITrafficBoxHold | null;
+}
+
+export interface ITrafficBoxHold {
+  distanceMeters: number;
+  cause: 'lead' | 'red';
 }
 
 export type TrafficSensor = (vehicle: IVehicleState, path: IDrivablePath) => ITrafficSituation | null;
@@ -32,6 +37,9 @@ export interface ITrafficGovernorParameters {
   committedPastLineMeters: number;
   approachResponseSeconds: number;
   holdingAccelerationMps2: number;
+  deadlockReleaseSeconds: number;
+  releasedLineToleranceMeters: number;
+  stalledSpeedMps: number;
 }
 
 export interface ITrafficGovernorState {
@@ -60,7 +68,12 @@ export const defaultTrafficGovernorParameters: ITrafficGovernorParameters = {
   committedPastLineMeters: 0.5,
   approachResponseSeconds: 0.5,
   holdingAccelerationMps2: 0.5,
+  deadlockReleaseSeconds: 30,
+  releasedLineToleranceMeters: 5,
+  stalledSpeedMps: 0.2,
 };
+
+const releasableCauses: readonly GovernorHoldCause[] = ['yield', 'stop-sign'];
 
 interface ILimit {
   cause: GovernorHoldCause;
@@ -71,16 +84,54 @@ export function createTrafficGovernor(
   inner: ControlPolicy,
   sense: TrafficSensor,
   overrides: Partial<ITrafficGovernorParameters> = {},
+  clock: (() => number) | null = null,
 ): ITrafficGovernor {
   const parameters: ITrafficGovernorParameters = { ...defaultTrafficGovernorParameters, ...overrides };
   let state: ITrafficGovernorState = { cause: null, holding: false, limitMps2: Number.POSITIVE_INFINITY, situation: null };
   let yellowDecision: { stopDistanceMeters: number; stop: boolean } | null = null;
+  let stalledSinceSeconds: number | null = null;
+  let releasedLine: { stopDistanceMeters: number } | null = null;
+
+  const isReleased = (stop: GovernorHoldCause, stopDistanceMeters: number): boolean => {
+    if (!releasedLine || !releasableCauses.includes(stop) || Math.abs(releasedLine.stopDistanceMeters - stopDistanceMeters) > parameters.releasedLineToleranceMeters) {
+      releasedLine = null;
+
+      return false;
+    }
+
+    releasedLine.stopDistanceMeters = stopDistanceMeters;
+
+    return true;
+  };
+
+  const trackStall = (vehicle: IVehicleState, situation: ITrafficSituation | null, cause: GovernorHoldCause | null): void => {
+    const now = clock?.();
+
+    const stopDistanceMeters = situation?.stopDistanceMeters ?? null;
+
+    if (now === undefined || !cause || !releasableCauses.includes(cause) || vehicle.speed >= parameters.stalledSpeedMps || stopDistanceMeters === null) {
+      stalledSinceSeconds = null;
+
+      return;
+    }
+
+    stalledSinceSeconds ??= now;
+
+    if (now - stalledSinceSeconds >= parameters.deadlockReleaseSeconds) {
+      releasedLine = { stopDistanceMeters };
+      stalledSinceSeconds = null;
+    }
+  };
 
   const limitFor = (vehicle: IVehicleState, situation: ITrafficSituation, vehicleParameters: IVehicleParameters): ILimit | null => {
     const limits: ILimit[] = [];
     const stop = situation.stopReason && situation.stopDistanceMeters !== null ? situation.stopReason : null;
 
-    if (stop && situation.stopDistanceMeters !== null) {
+    if (!stop) {
+      releasedLine = null;
+    }
+
+    if (stop && situation.stopDistanceMeters !== null && !isReleased(stop, situation.stopDistanceMeters)) {
       const gap = situation.stopDistanceMeters - parameters.frontReachMeters - parameters.stopMarginMeters;
       const mustStop = stop === 'yellow' ? shouldStopForYellow(vehicle.speed, gap, situation.stopDistanceMeters) : true;
 
@@ -97,11 +148,11 @@ export function createTrafficGovernor(
       limits.push({ cause: 'lead', accelerationMps2: followAcceleration(vehicle.speed, situation.lead) });
     }
 
-    if (situation.boxHoldDistanceMeters !== null) {
-      const gap = situation.boxHoldDistanceMeters - parameters.frontReachMeters - parameters.stopMarginMeters;
+    if (situation.boxHold) {
+      const gap = situation.boxHold.distanceMeters - parameters.frontReachMeters - parameters.stopMarginMeters;
 
       if (gap > -parameters.committedPastLineMeters - parameters.stopMarginMeters) {
-        limits.push({ cause: 'lead', accelerationMps2: stopAcceleration(vehicle.speed, gap, vehicleParameters) });
+        limits.push({ cause: situation.boxHold.cause, accelerationMps2: stopAcceleration(vehicle.speed, gap, vehicleParameters) });
       }
     }
 
@@ -155,6 +206,7 @@ export function createTrafficGovernor(
     const output = inner(vehicle, path, profile, tracking, vehicleParameters);
     const governed = limit !== null && limit.accelerationMps2 < output.command.acceleration;
     const holding = limit !== null && (governed || limit.accelerationMps2 < parameters.holdingAccelerationMps2);
+    trackStall(vehicle, situation, holding && limit ? limit.cause : null);
     state = {
       cause: holding && limit ? limit.cause : null,
       holding,

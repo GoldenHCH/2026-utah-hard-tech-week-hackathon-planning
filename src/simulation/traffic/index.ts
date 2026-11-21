@@ -1,5 +1,6 @@
 export { createTrafficSystem, TrafficSystem } from './traffic-system';
 export type {
+  BoxHoldReason,
   CrossingZone,
   CrossingZoneEntry,
   ExternalRoutePlacement,

@@ -322,7 +322,12 @@ export class RideSimulation {
     const basePolicy = this.safeguardedPolicy?.policy ?? classicalPolicyDescriptor.policy;
     const trafficLink = this.trafficLink;
     this.governor = trafficLink
-      ? createTrafficGovernor(basePolicy, (vehicle) => trafficLink.sense(vehicle, this.driver.getActiveRouteEdgeIds()))
+      ? createTrafficGovernor(
+          basePolicy,
+          (vehicle) => trafficLink.sense(vehicle, this.driver.getActiveRouteEdgeIds()),
+          {},
+          () => this.driver.getTimeSeconds(),
+        )
       : null;
 
     return new RideDriver({
