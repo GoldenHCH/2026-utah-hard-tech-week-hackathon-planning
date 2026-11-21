@@ -43,6 +43,7 @@ import type {
   LookAheadResult,
   NetworkPlacement,
   NpcVehicleState,
+  PlannedLaneSample,
   SignalHeadState,
   SignalPhase,
   StopReason,
@@ -303,6 +304,7 @@ export class TrafficSystem {
     const fromKerb = Math.max(0, originEdge.laneOffsets.length - 1 - originLane);
     const horizon = Math.max(0, query.horizonMeters);
     const route = this._routeFrom(query);
+    const planned = this._plannedOffsetsFrom(query);
 
     if (matched) {
       matched.lookRoute = route;
@@ -320,9 +322,11 @@ export class TrafficSystem {
         break;
       }
 
-      const lane = routeIndex === 0 ? originLane : Math.max(0, edge.laneOffsets.length - 1 - fromKerb);
+      const plannedOffset = offsetAlong(planned[routeIndex], edge.length);
+      const keptLane = routeIndex === 0 ? originLane : Math.max(0, edge.laneOffsets.length - 1 - fromKerb);
+      const lane = plannedOffset === undefined ? keptLane : nearestTravelLane(edge, plannedOffset);
       lanes.push(lane);
-      offsets.push(routeIndex === 0 ? query.laneOffsetMeters : (edge.laneOffsets[lane] ?? 0));
+      offsets.push(routeIndex === 0 ? query.laneOffsetMeters : (plannedOffset ?? edge.laneOffsets[lane] ?? 0));
     }
 
     for (let routeIndex = 0; routeIndex < lanes.length; routeIndex += 1) {
@@ -350,7 +354,7 @@ export class TrafficSystem {
     }
 
     const entry = this._entryMovement(query, originEdge.index, originLane);
-    result.leadVehicle = this._leadOnRoute(route, lanes, offsets, entry, query.distanceAlongEdge, horizon, origin, matched);
+    result.leadVehicle = this._leadOnRoute(route, lanes, offsets, planned, entry, query.distanceAlongEdge, horizon, origin, matched);
     this._boxHold(result, route, query.distanceAlongEdge, horizon, matched?.speed ?? 0);
 
     return result;
@@ -2364,6 +2368,7 @@ export class TrafficSystem {
     route: readonly number[],
     lanes: readonly number[],
     offsets: readonly number[],
+    planned: readonly (readonly PlannedLaneSample[] | undefined)[],
     entry: Movement | undefined,
     startDistance: number,
     horizon: number,
@@ -2407,7 +2412,8 @@ export class TrafficSystem {
         const relative = wrapAngle(other.heading - projection.heading);
         const lengthwise = 2.25 * Math.abs(Math.cos(relative)) + 0.9 * Math.abs(Math.sin(relative));
         const sideways = 0.9 * Math.abs(Math.cos(relative)) + 2.25 * Math.abs(Math.sin(relative));
-        const lateralGap = Math.abs(projection.offset - (offsets[routeIndex] ?? 0)) - sideways;
+        const laneOffset = routeIndex === 0 ? (offsets[0] ?? 0) : (offsetAlong(planned[routeIndex], projection.distance) ?? offsets[routeIndex] ?? 0);
+        const lateralGap = Math.abs(projection.offset - laneOffset) - sideways;
 
         const crossing = Math.abs(relative) > crossingHeadingRadians;
 
@@ -2457,6 +2463,17 @@ export class TrafficSystem {
     return route.map((edgeId) => this._network.edgeIndexById.get(edgeId) ?? -1);
   }
 
+  private _plannedOffsetsFrom(query: LookAheadQuery): (readonly PlannedLaneSample[] | undefined)[] {
+    const plannedLanes = query.plannedLanes;
+    const start = query.edgeIds.indexOf(query.edgeId);
+
+    if (!plannedLanes || plannedLanes.length !== query.edgeIds.length || start < 0) {
+      return [];
+    }
+
+    return plannedLanes.slice(start, start + 48).map((samples) => (samples.length > 0 ? samples : undefined));
+  }
+
   private _matchExternal(x: number, y: number): TrackedExternal | undefined {
     let best: TrackedExternal | undefined;
     let bestDistance = externalMatchMetres;
@@ -2502,6 +2519,34 @@ export class TrafficSystem {
 
     return index === undefined ? undefined : this._network.edges[index];
   }
+}
+
+function offsetAlong(samples: readonly PlannedLaneSample[] | undefined, distance: number): number | undefined {
+  const first = samples?.[0];
+
+  if (!samples || !first) {
+    return undefined;
+  }
+
+  if (distance <= first.distanceAlongEdge) {
+    return first.offsetMeters;
+  }
+
+  for (let index = 1; index < samples.length; index += 1) {
+    const before = samples[index - 1];
+    const after = samples[index];
+
+    if (!before || !after || distance > after.distanceAlongEdge) {
+      continue;
+    }
+
+    const span = after.distanceAlongEdge - before.distanceAlongEdge;
+    const share = span > 1e-9 ? (distance - before.distanceAlongEdge) / span : 1;
+
+    return before.offsetMeters + (after.offsetMeters - before.offsetMeters) * share;
+  }
+
+  return samples[samples.length - 1]?.offsetMeters;
 }
 
 function isAheadOf(npc: NpcVehicle, x: number, y: number): boolean {

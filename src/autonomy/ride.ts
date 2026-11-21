@@ -1,5 +1,5 @@
 import { computeControl } from './controller';
-import { buildTripPath, locateOnEdge, poseAtLocation } from './path';
+import { buildTripLanePath, locateOnEdge, poseAtLocation } from './path';
 import { planTrip } from './planner';
 import { buildSpeedProfile, predictTravelTimeSeconds } from './speed';
 import { stepVehicle } from './vehicle';
@@ -7,6 +7,7 @@ import { defaultVehicleParameters } from './types';
 import type { ControlPolicy } from './learned/types';
 import type {
   IDrivablePath,
+  IEdgeLanePlan,
   IPose,
   IRoadGraph,
   IRoadLocation,
@@ -79,6 +80,7 @@ export interface IRideTick {
 interface IActiveLeg {
   edgeIds: readonly string[];
   path: IDrivablePath;
+  lanePlans: readonly IEdgeLanePlan[];
   profile: ISpeedProfile;
   tracking: ITrackingState;
   destination: IRoadLocation;
@@ -157,6 +159,10 @@ export class RideDriver {
 
   public getActiveRouteEdgeIds(): readonly string[] | null {
     return this.activeLeg?.edgeIds ?? null;
+  }
+
+  public getActiveLanePlans(): readonly IEdgeLanePlan[] | null {
+    return this.activeLeg?.lanePlans ?? null;
   }
 
   public requestRide(request: IRideRequest): IRideDecision {
@@ -322,12 +328,14 @@ export class RideDriver {
       return `unreachable: ${trip.reason}`;
     }
 
-    const path = buildTripPath(this.config.graph, trip);
+    const lanePath = buildTripLanePath(this.config.graph, trip);
+    const path = lanePath.path;
     const profile = buildSpeedProfile(path, startSpeedMps, { maxSpeedMps: this.config.vehicleParameters.maxSpeed });
 
     return {
       edgeIds: trip.edgeIds,
       path,
+      lanePlans: lanePath.lanePlans,
       profile,
       tracking: { nearestIndex: 0 },
       destination: to,

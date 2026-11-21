@@ -70,6 +70,12 @@ export interface LookAheadQuery {
   distanceAlongEdge: number;
   laneOffsetMeters: number;
   horizonMeters: number;
+  plannedLanes?: readonly (readonly PlannedLaneSample[])[];
+}
+
+export interface PlannedLaneSample {
+  distanceAlongEdge: number;
+  offsetMeters: number;
 }
 
 export interface LookAheadLead {

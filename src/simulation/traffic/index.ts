@@ -9,6 +9,7 @@ export type {
   LookAheadQuery,
   LookAheadResult,
   NetworkPlacement,
+  PlannedLaneSample,
   NpcVehicleState,
   SignalHeadState,
   SignalKind,

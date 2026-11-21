@@ -325,7 +325,7 @@ export class RideSimulation {
     this.governor = trafficLink
       ? createTrafficGovernor(
           basePolicy,
-          (vehicle) => trafficLink.sense(vehicle, this.driver.getActiveRouteEdgeIds()),
+          (vehicle) => trafficLink.sense(vehicle, this.driver.getActiveRouteEdgeIds(), this.driver.getActiveLanePlans()),
           {},
           () => this.driver.getTimeSeconds(),
         )

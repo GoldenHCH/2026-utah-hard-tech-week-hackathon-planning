@@ -1,6 +1,7 @@
+import { laneOffsetAt } from '../autonomy/lanes';
 import type { ITrafficSituation } from '../autonomy/traffic-governor';
-import type { IVehicleState } from '../autonomy/types';
-import type { ExternalVehicle, LookAheadResult, TrafficSystem } from '../simulation/traffic';
+import type { IEdgeLanePlan, IVehicleState } from '../autonomy/types';
+import type { ExternalVehicle, LookAheadResult, PlannedLaneSample, TrafficSystem } from '../simulation/traffic';
 import type { Point } from '../simulation/types';
 import type { World } from '../simulation/world';
 
@@ -27,12 +28,15 @@ const candidateEdgeCount = 4;
 const onEdgeLateralMeters = 8;
 const edgeEndSlackMeters = 0.5;
 const maxRouteLateralMeters = 15;
+const laneSampleSpacingMeters = 5;
 
 export class RobotaxiTrafficLink {
   private readonly world: World;
   private readonly traffic: TrafficSystem;
   private routeSource: readonly string[] | null = null;
   private routeEdgeIds: number[] = [];
+  private plannedLanes: PlannedLaneSample[][] = [];
+  private planSource: readonly IEdgeLanePlan[] | null = null;
   private routeIndex = 0;
   private lastResult: LookAheadResult | null = null;
   private lastProjection: IRouteProjection | null = null;
@@ -73,8 +77,9 @@ export class RobotaxiTrafficLink {
     return this.lastProjection;
   }
 
-  public sense(vehicle: IVehicleState, route: readonly string[] | null): ITrafficSituation | null {
+  public sense(vehicle: IVehicleState, route: readonly string[] | null, lanePlans: readonly IEdgeLanePlan[] | null = null): ITrafficSituation | null {
     const projection = route ? this.project(vehicle, route) : null;
+    this.updatePlannedOffsets(lanePlans);
     this.lastProjection = projection;
     const placement = projection ?? (route ? this.traffic.locate(vehicle.x, vehicle.y, vehicle.heading) : null);
 
@@ -90,6 +95,7 @@ export class RobotaxiTrafficLink {
       distanceAlongEdge: placement.distanceAlongEdge,
       laneOffsetMeters: placement.laneOffsetMeters,
       horizonMeters: lookAheadHorizonMeters,
+      ...(projection && this.plannedLanes.length === this.routeEdgeIds.length ? { plannedLanes: this.plannedLanes } : {}),
     });
     this.lastResult = result;
 
@@ -100,6 +106,16 @@ export class RobotaxiTrafficLink {
       boxHold:
         result.boxHoldDistance !== null && result.boxHoldReason !== null ? { distanceMeters: result.boxHoldDistance, cause: result.boxHoldReason } : null,
     };
+  }
+
+  private updatePlannedOffsets(lanePlans: readonly IEdgeLanePlan[] | null): void {
+    if (lanePlans === this.planSource) {
+      return;
+    }
+
+    this.planSource = lanePlans;
+    const matches = lanePlans !== null && lanePlans.length === this.routeEdgeIds.length && lanePlans.every((plan, index) => Number(plan.edgeId) === this.routeEdgeIds[index]);
+    this.plannedLanes = matches ? lanePlans.map(sampleLanePlan) : [];
   }
 
   public project(vehicle: IVehicleState, route: readonly string[]): IRouteProjection | null {
@@ -148,6 +164,19 @@ export class RobotaxiTrafficLink {
 
     return best;
   }
+}
+
+function sampleLanePlan(plan: IEdgeLanePlan): PlannedLaneSample[] {
+  const samples: PlannedLaneSample[] = [];
+  const span = Math.max(0, plan.toDistanceMeters - plan.fromDistanceMeters);
+  const count = Math.max(1, Math.ceil(span / laneSampleSpacingMeters));
+
+  for (let index = 0; index <= count; index += 1) {
+    const distanceAlongEdge = plan.fromDistanceMeters + (span * index) / count;
+    samples.push({ distanceAlongEdge, offsetMeters: laneOffsetAt(plan, distanceAlongEdge) });
+  }
+
+  return samples;
 }
 
 function projectOntoPolyline(points: readonly Point[], x: number, y: number): IEdgeProjection {
