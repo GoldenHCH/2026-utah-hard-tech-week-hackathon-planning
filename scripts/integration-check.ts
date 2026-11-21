@@ -10,7 +10,7 @@ import { RobotaxiTrafficLink } from '../src/integration/traffic-link';
 import { roadLocationAtNode } from '../src/integration/world-to-road-graph';
 import { createTrafficSystem } from '../src/simulation/traffic';
 import { buildJunctionGeometry, holdClearance, holdClearanceMetres, holdRearDistance } from '../src/simulation/traffic/junctions';
-import { buildRoadNetwork } from '../src/simulation/traffic/lanes';
+import { buildRoadNetwork, poseWithOffset } from '../src/simulation/traffic/lanes';
 import type { CrossingZone, ExternalVehicle, NpcVehicleState, SignalHeadState, TrafficSystem } from '../src/simulation/traffic';
 import type { Point, WorldData, WorldEdge } from '../src/simulation/types';
 import { World } from '../src/simulation/world';
@@ -102,6 +102,7 @@ const phantomCrossLaneOffsets = [3.5, 7];
 const crossingObstacleCase = { inEdge: 1469, outEdge: 1471, approachMeters: 60, offsetsMeters: [2.5, 3.0, 3.3], anglesDegrees: [60, 90], extraSeconds: 90 };
 const crossingObstacleId = 'stalled-crossing-car';
 const narrowRoad = { approachEdge: 377, narrowEdge: 374, oncomingEdge: 375, feederEdge: 373, vehicleCount: 4, pickupBeforeEndMeters: 40, feederDistanceMeters: 30, everySeconds: 6, streamSeconds: 150, maxWaitSeconds: 60 };
+const deadlockRespawn = { edgeId: 12, robotaxiDistanceMeters: 70, npcDistanceMeters: 30, stepSeconds: 0.1, limitSeconds: 40, releaseSeconds: 20, slackSeconds: 5 };
 const wrongWay = { edgesToTest: 20, clearOfEndsMeters: 30, farRouteEdgeId: 0 };
 const predictionSweep = { idleSeconds: [0, 22.5, 30, 52.5] };
 const yieldRelease = { lineMeters: 20, limitSeconds: 120, stepSeconds: 0.02, interruptAfterReleaseSeconds: 0.5, interruptSeconds: 15 };
@@ -634,11 +635,12 @@ function recordPrediction(label: string, decidedAtSeconds: number, predicted: nu
   const predictedTrip = predicted === null ? null : predicted - decidedAtSeconds;
   const actualTrip = actual === null ? null : actual - decidedAtSeconds;
   const freeTrip = predictedTrip === null ? null : predictedTrip - padding;
-  const stallBound = freeTrip === null ? null : freeTrip + heldSeconds + predictionSlackSeconds;
+  const creditedHold = Math.min(heldSeconds, padding);
+  const stallBound = freeTrip === null ? null : freeTrip + creditedHold + predictionSlackSeconds;
   record(
-    `${label}: no stall (actual <= unpadded prediction + governor holds + ${predictionSlackSeconds} s)`,
+    `${label}: no stall (actual <= unpadded prediction + governor holds up to the signal allowance + ${predictionSlackSeconds} s)`,
     stallBound !== null && actualTrip !== null && actualTrip <= stallBound,
-    `unpadded ${freeTrip?.toFixed(0) ?? 'n/a'} s + held ${heldSeconds.toFixed(0)} s + ${predictionSlackSeconds} s = ${stallBound?.toFixed(0) ?? 'n/a'} s, actual ${actualTrip?.toFixed(0) ?? 'n/a'} s`,
+    `unpadded ${freeTrip?.toFixed(0) ?? 'n/a'} s + held ${heldSeconds.toFixed(0)} s (credited ${creditedHold.toFixed(0)} s of the ${padding.toFixed(0)} s allowance) + ${predictionSlackSeconds} s = ${stallBound?.toFixed(0) ?? 'n/a'} s, actual ${actualTrip?.toFixed(0) ?? 'n/a'} s`,
   );
   record(
     `${label}: back no later than predicted, prediction at most ${maxPredictionOvershootShare * 100}% above actual`,
@@ -1228,6 +1230,62 @@ function runNarrowRoad(world: World): IRunStats {
   return monitor.getStats();
 }
 
+function checkDeadlockRespawn(world: World): void {
+  const traffic = createTrafficSystem(world, { seed: trafficSeed, vehicleCount: 1 });
+  const network = buildRoadNetwork(world);
+  const edge = network.edges[network.edgeIndexById.get(deadlockRespawn.edgeId) ?? -1];
+  const worldEdge = world.edgeById(deadlockRespawn.edgeId);
+  const opposite = worldEdge.oppositeEdgeId === undefined ? undefined : world.edgeById(worldEdge.oppositeEdgeId);
+  const next = world.outgoingEdges(worldEdge.to).find((candidate) => candidate.id !== worldEdge.oppositeEdgeId);
+
+  if (!edge || !opposite || !next) {
+    record('NPC in a mutual wait with a stopped robotaxi respawns after 20 s', false, `edge ${deadlockRespawn.edgeId} has no opposite or exit`);
+
+    return;
+  }
+
+  const laneOffset = edge.laneOffsets[edge.laneOffsets.length - 1] ?? 0;
+  const pose = poseWithOffset(edge, deadlockRespawn.robotaxiDistanceMeters, laneOffset);
+  const oppositeDistance = opposite.length - deadlockRespawn.robotaxiDistanceMeters;
+  const robotaxi: ExternalVehicle = {
+    id: 'robotaxi',
+    x: pose.x,
+    y: pose.y,
+    heading: pose.heading + Math.PI,
+    speed: 0,
+    length: 4.5,
+    width: 1.8,
+    routePlacement: { edgeId: opposite.id, distanceAlongEdge: oppositeDistance, laneOffsetMeters: -laneOffset },
+  };
+  const query = { edgeIds: [opposite.id], edgeId: opposite.id, distanceAlongEdge: oppositeDistance, laneOffsetMeters: -laneOffset, horizonMeters: 90 };
+  const placed = traffic.placeVehicle(0, deadlockRespawn.edgeId, deadlockRespawn.npcDistanceMeters, next.id);
+  let stoppedAt: number | null = null;
+  let respawnedAt: number | null = null;
+  let leadSeen = false;
+
+  for (let elapsed = 0; placed && elapsed < deadlockRespawn.limitSeconds && respawnedAt === null; elapsed += deadlockRespawn.stepSeconds) {
+    const lead = traffic.lookAhead(query).leadVehicle;
+    leadSeen = leadSeen || lead !== null;
+    traffic.step(deadlockRespawn.stepSeconds, [robotaxi]);
+    const npc = traffic.vehicles()[0];
+
+    if (stoppedAt === null && npc && npc.edgeId === deadlockRespawn.edgeId && npc.speed < realStopSpeedMps && elapsed > 1) {
+      stoppedAt = elapsed;
+    }
+
+    if (traffic.metrics().externalDeadlockRespawnCount > 0) {
+      respawnedAt = elapsed;
+    }
+  }
+
+  const waited = stoppedAt !== null && respawnedAt !== null ? respawnedAt - stoppedAt : null;
+  record(
+    'NPC in a mutual wait with a stopped robotaxi respawns after 20 s',
+    leadSeen && waited !== null && waited >= deadlockRespawn.releaseSeconds - 0.5 && waited <= deadlockRespawn.releaseSeconds + deadlockRespawn.slackSeconds,
+    `NPC driven up to a stopped robotaxi facing it on edge ${deadlockRespawn.edgeId} (each the other's lead): ${placed ? '' : 'not placed; '}stopped at ${stoppedAt?.toFixed(1) ?? 'never'} s, respawned ${waited === null ? 'never' : `${waited.toFixed(1)} s later`}`,
+  );
+}
+
 function checkWrongWayPlacement(world: World): void {
   const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
   const link = new RobotaxiTrafficLink(world, traffic);
@@ -1366,14 +1424,16 @@ function main(): void {
     runs.push(runStopSignRide(world, descriptor, `stop-sign ride ${kind}`));
   }
 
-  const holdRuns = [...runs, runBrowserPacedDemo(world, neural, 'demo browser-paced neural')];
+  const browserPaced = runBrowserPacedDemo(world, neural, 'demo browser-paced neural');
   runs.push(...phantomCrossLaneOffsets.map((offset) => runPhantomJunction(world, offset)));
   runs.push(runMutualWaitCase(world));
   runs.push(runNarrowRoad(world));
+  const holdRuns = [...runs, browserPaced];
   checkOffEdgeStopSign(world);
   checkCrossingObstacles(world);
   checkStopLineSetbacks(world);
   checkWrongWayPlacement(world);
+  checkDeadlockRespawn(world);
   checkYieldRelease(world);
   checkPredictionPhaseSweep(world);
 
