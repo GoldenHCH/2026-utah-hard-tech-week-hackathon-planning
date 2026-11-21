@@ -287,7 +287,7 @@ const barDepthToleranceMetres = 0.02;
 const minimumTriangleAreaSquareMetres = 1e-6;
 const lineOffsetToleranceMetres = 0.02;
 const endLossToleranceMetres = 0.02;
-const endLossCapMetres = 6;
+const stationStepMetres = 0.25;
 const noLineSectionFractions = [0.25, 0.5, 0.75] as const;
 const sectionOverhangMetres = 0.5;
 const foreignToleranceMetres = 0.05;
@@ -842,6 +842,7 @@ function checkRoadMarkings(): void {
   let unexplainedLosses = 0;
   let extensions = 0;
   let checkedEnds = 0;
+  let blockedStations = 0;
 
   for (const road of roads) {
     const lines = linesByRoad.get(road) ?? [];
@@ -854,20 +855,29 @@ function checkRoadMarkings(): void {
     const minimumPaint = hasSolid ? minimumSolidMetres : minimumDashMetres;
     const alongs = paintedAlongs.get(road) ?? [];
     const measured: IPaintedInterval[] = [];
-    const noteLoss = (metres: number, distance: number, where: string): void => {
-      if (metres <= endLossToleranceMetres) {
-        return;
+    const firstClearStation = (from: number, limit: number, direction: 1 | -1): number => {
+      let station = from;
+
+      while ((direction > 0 ? station < limit : station > limit) && blockedAt(road, station)) {
+        blockedStations += 1;
+        station += direction * stationStepMetres;
       }
 
-      endLosses.push({ edgeId: road.id, metres });
-      const explained = blockedAt(road, distance);
+      return station;
+    };
+    const noteMismatch = (where: string, painted: number, expected: number): void => {
+      unexplainedLosses += 1;
 
-      if (!explained || metres > endLossCapMetres) {
-        unexplainedLosses += 1;
-
-        if (lossSamples.length < 3) {
-          lossSamples.push(`edge ${road.id} ${where} lost ${metres.toFixed(2)} m${explained ? ' (over the cap)' : ' with its base end clear of other roads'}`);
-        }
+      if (lossSamples.length < 3) {
+        lossSamples.push(
+          `edge ${road.id} ${where} painted to ${painted.toFixed(2)} m but the first station clear of other roads is ${expected.toFixed(2)} m` +
+            `${painted > expected ? ' (clear paint removed)' : ' (paint inside a blocked stretch)'}`,
+        );
+      }
+    };
+    const noteLoss = (metres: number): void => {
+      if (metres > endLossToleranceMetres) {
+        endLosses.push({ edgeId: road.id, metres });
       }
     };
 
@@ -877,10 +887,22 @@ function checkRoadMarkings(): void {
       }
 
       checkedEnds += 2;
+      const clearStart = firstClearStation(base.start, base.end, 1);
+      const clearEnd = firstClearStation(base.end, clearStart, -1);
       const inside = alongs.filter((along) => along >= base.start - 0.5 && along <= base.end + 0.5);
 
+      if (clearEnd - clearStart < minimumPaint) {
+        noteLoss(base.end - base.start);
+
+        if (inside.length > 0) {
+          noteMismatch('whole interval', Math.min(...inside), clearStart);
+        }
+
+        continue;
+      }
+
       if (inside.length === 0) {
-        noteLoss(base.end - base.start, blockedAt(road, base.start) ? base.start : base.end, 'whole interval');
+        noteMismatch('whole interval', base.end, clearStart);
         continue;
       }
 
@@ -893,22 +915,31 @@ function checkRoadMarkings(): void {
         lossSamples.push(`edge ${road.id} painted [${paintedStart.toFixed(2)}, ${paintedEnd.toFixed(2)}] beyond its base [${base.start.toFixed(2)}, ${base.end.toFixed(2)}]`);
       }
 
-      noteLoss(paintedStart - base.start, base.start, 'start');
+      noteLoss(paintedStart - base.start);
+
+      if (Math.abs(paintedStart - clearStart) > endLossToleranceMetres) {
+        noteMismatch('start', paintedStart, clearStart);
+      }
 
       if (hasSolid) {
-        noteLoss(base.end - paintedEnd, base.end, 'end');
+        noteLoss(base.end - paintedEnd);
+
+        if (Math.abs(paintedEnd - clearEnd) > endLossToleranceMetres) {
+          noteMismatch('end', paintedEnd, clearEnd);
+        }
+
         continue;
       }
 
       const lastDashStart = paintedStart + dashPeriodMetres * Math.floor((paintedEnd - paintedStart + endLossToleranceMetres) / dashPeriodMetres);
-      const untrimmedPattern =
-        base.end - lastDashStart >= minimumDashMetres - endLossToleranceMetres &&
-        base.end < lastDashStart + dashPeriodMetres + minimumDashMetres + endLossToleranceMetres &&
-        Math.abs(paintedEnd - Math.min(lastDashStart + dashLengthMetres, base.end)) <= endLossToleranceMetres;
+      const patternEndsAtClearStation =
+        clearEnd - lastDashStart >= minimumDashMetres - endLossToleranceMetres &&
+        clearEnd < lastDashStart + dashPeriodMetres + minimumDashMetres + endLossToleranceMetres &&
+        Math.abs(paintedEnd - Math.min(lastDashStart + dashLengthMetres, clearEnd)) <= endLossToleranceMetres;
+      noteLoss(base.end - clearEnd);
 
-      if (!untrimmedPattern) {
-        const fullLastDash = paintedEnd - lastDashStart >= dashLengthMetres - endLossToleranceMetres;
-        noteLoss(fullLastDash ? Math.max(base.end - (lastDashStart + dashPeriodMetres + minimumDashMetres), endLossToleranceMetres * 2) : base.end - paintedEnd, base.end, 'end');
+      if (!patternEndsAtClearStation) {
+        noteMismatch('end', paintedEnd, clearEnd);
       }
     }
 
@@ -920,8 +951,9 @@ function checkRoadMarkings(): void {
     'no unexplained marking loss',
     unexplainedLosses === 0 && extensions === 0 && checkedEnds > 0,
     `${checkedEnds} interval ends measured from the mesh against the trim formula plus crossing cuts, ${endLosses.length} shortened by ` +
-      `${endLosses.reduce((sum, loss) => sum + loss.metres, 0).toFixed(1)} m in total, worst ${worstLoss ? `${worstLoss.metres.toFixed(2)} m on edge ${worstLoss.edgeId}` : 'none'} ` +
-      `(cap ${endLossCapMetres} m), ${unexplainedLosses} unexplained or over the cap, ${extensions} painted beyond the base` +
+      `${endLosses.reduce((sum, loss) => sum + loss.metres, 0).toFixed(1)} m in total, worst ${worstLoss ? `${worstLoss.metres.toFixed(2)} m on edge ${worstLoss.edgeId}` : 'none'}, ` +
+      `${blockedStations} removed ${stationStepMetres} m stations each inside another road's junction zone or crossing interval, ` +
+      `${unexplainedLosses} ends not at the first clear station, ${extensions} painted beyond the base` +
       `${lossSamples.length > 0 ? `; ${lossSamples.slice(0, 3).join('; ')}` : ''}`,
   );
 
