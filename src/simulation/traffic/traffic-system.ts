@@ -12,6 +12,7 @@ import {
   laneStride,
   movementPose,
   movementsConflict,
+  narrowRoadMetres,
   obstacleMarginMetres,
   sweepNear,
 } from './junctions';
@@ -179,7 +180,6 @@ const stopSignReachMetres = 2;
 const oncomingPassMetres = 2.1;
 const oncomingHeadingRadians = (3 * Math.PI) / 4;
 const waitingOnExternalMetres = 15;
-const narrowRoadMetres = 4;
 const narrowClaimReachMetres = 5;
 const narrowClaimSeconds = 3;
 const externalDeadlockSeconds = 20;
@@ -1214,7 +1214,8 @@ export class TrafficSystem {
         external.leadNpc === index &&
         this._time - external.leadNpcTime <= leadMemorySeconds &&
         external.speed < stoppedSpeedMps &&
-        Math.abs(wrapAngle(external.heading - npc.heading)) > crossingHeadingRadians,
+        Math.abs(wrapAngle(external.heading - npc.heading)) > crossingHeadingRadians &&
+        !this._waitsForNarrowRoadFrom(external, npc.edgeIndex),
     );
   }
 

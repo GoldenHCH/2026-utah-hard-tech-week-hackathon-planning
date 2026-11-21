@@ -65,6 +65,7 @@ export const exitClearMetres = 1.5;
 export const bodyHalfLengthMetres = 2.25;
 export const bodyHalfWidthMetres = 0.9;
 export const obstacleMarginMetres = 0.3;
+export const narrowRoadMetres = 4;
 
 const sampleSpacingMetres = 0.5;
 export const holdClearanceMetres = 3.0;
@@ -422,7 +423,7 @@ export function buildJunctionGeometry(network: RoadNetwork, junctionOverride?: (
         const setback = holdSetbackFor(geometry, approach);
         const stopLine = approach.length - (geometry.endZone[approachIndex] ?? 0) - setback;
         geometry.holdSetback[approachIndex] = setback;
-        geometry.waitOverlap[approachIndex] = holdClearance(geometry, approach, holdRearDistance(stopLine)).downstream < obstacleMarginMetres;
+        geometry.waitOverlap[approachIndex] = holdClearance(geometry, approach, holdRearDistance(stopLine), true).downstream < obstacleMarginMetres;
       }
     }
   }
@@ -457,7 +458,7 @@ export interface HoldClearance {
   upstream: number;
 }
 
-export function holdClearance(geometry: JunctionGeometry, approach: EdgeGeometry, rear: number): HoldClearance {
+export function holdClearance(geometry: JunctionGeometry, approach: EdgeGeometry, rear: number, ownRoadTurns: boolean): HoldClearance {
   let downstream = Number.POSITIVE_INFINITY;
   let upstream = Number.POSITIVE_INFINITY;
 
@@ -467,7 +468,7 @@ export function holdClearance(geometry: JunctionGeometry, approach: EdgeGeometry
     const cy = pose.y + Math.sin(pose.heading) * centreOffsetMetres;
     downstream = Math.min(
       downstream,
-      nearestSweptGap(geometry, approach.toIndex, cx, cy, pose.heading, (movement) => movement.fromEdge === approach.index || movement.toEdge === approach.oppositeIndex),
+      nearestSweptGap(geometry, approach.toIndex, cx, cy, pose.heading, (movement) => movement.fromEdge === approach.index || (!ownRoadTurns && movement.toEdge === approach.oppositeIndex)),
     );
     upstream = Math.min(
       upstream,
@@ -501,7 +502,8 @@ function holdSetbackFor(geometry: JunctionGeometry, approach: EdgeGeometry): num
     return 0;
   }
 
-  const clearanceAt = (setback: number): HoldClearance => holdClearance(geometry, approach, holdRearDistance(stopLine - setback));
+  const ownRoadTurns = approach.width >= narrowRoadMetres;
+  const clearanceAt = (setback: number): HoldClearance => holdClearance(geometry, approach, holdRearDistance(stopLine - setback), ownRoadTurns);
   const unset = clearanceAt(0);
 
   if (unset.downstream >= obstacleMarginMetres) {
