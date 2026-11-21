@@ -1,9 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { createNeuralPolicy, validateDrivingPolicyModel } from '../src/autonomy/learned/policy';
 import type { IControlPolicyDescriptor } from '../src/autonomy/learned/types';
+import { planTrip } from '../src/autonomy/planner';
+import { predictSignalDelaySeconds } from '../src/autonomy/signal-delay';
+import type { IRoadLocation } from '../src/autonomy/types';
 import { DemoScenario } from '../src/integration/demo-scenario';
 import { RideSimulation } from '../src/integration/ride-simulation';
+import { RobotaxiTrafficLink } from '../src/integration/traffic-link';
 import { roadLocationAtNode } from '../src/integration/world-to-road-graph';
+import { createTrafficSystem } from '../src/simulation/traffic';
 import type { CrossingZone, ExternalVehicle, NpcVehicleState, SignalHeadState, TrafficSystem } from '../src/simulation/traffic';
 import type { Point, WorldData, WorldEdge } from '../src/simulation/types';
 import { World } from '../src/simulation/world';
@@ -46,6 +51,9 @@ interface IRunStats {
   redStops: number;
   leadStops: number;
   longestLeadHoldSeconds: number;
+  longestHoldSeconds: number;
+  longestHoldCause: string;
+  heldSeconds: number;
 }
 
 interface IScriptedCar {
@@ -59,7 +67,7 @@ interface IScriptedCar {
 const worldPath = new URL('../public/data/slc-world.json', import.meta.url);
 const modelPath = new URL('../public/models/driving-policy.json', import.meta.url);
 const trafficSeed = 7;
-const vehicleCount = 80;
+const vehicleCount = readVehicleCount();
 const timeScale = 20;
 const physicsStepSeconds = 0.02;
 const advancePerStepSeconds = physicsStepSeconds / timeScale;
@@ -83,10 +91,29 @@ const scriptedSpawnRobotaxiDistanceMeters = 90;
 const scriptedStartBeforeHoldMeters = 12;
 const crossingScenarioLimitSeconds = 240;
 const maxLeadHoldSeconds = 90;
+const maxHoldSeconds = 120;
+const maxPredictionOvershootShare = 0.25;
+const phantomJunction = { inEdge: 1469, outEdge: 1471, crossEdge: 741, crossLaneOffset: 3.5, approachMeters: 60 };
+const phantomMaxLeadHoldSeconds = 5;
+const offEdgeStop = { edgeId: 56, x: -106.3, y: -353.8, heading: Math.PI, distance: 216.71, laneOffset: 8.75 };
+const offEdgeReleaseSeconds = 1.5;
+const farOffRouteMeters = 50;
+const mutualWaitCase = { vehicleCount: 140, seed: 7, idleSeconds: 250, maxStopSeconds: 60 };
 const browserFrameRealSeconds = 0.1;
 const browserIdleFramesBeforeDemo = 30;
 const browserFrameLimit = 20000;
 const rows: ICheckRow[] = [];
+
+function readVehicleCount(): number {
+  const raw = process.env.NPCS ?? process.argv[2] ?? '80';
+  const count = Number(raw);
+
+  if (!Number.isInteger(count) || count < 0) {
+    throw new Error(`NPC count must be a non-negative integer, got ${raw}`);
+  }
+
+  return count;
+}
 
 function record(name: string, passed: boolean, details: string): void {
   rows.push({ name, passed, details });
@@ -111,6 +138,9 @@ function newStats(label: string): IRunStats {
     redStops: 0,
     leadStops: 0,
     longestLeadHoldSeconds: 0,
+    longestHoldSeconds: 0,
+    longestHoldCause: 'none',
+    heldSeconds: 0,
   };
 }
 
@@ -232,27 +262,59 @@ function roadInZone(zone: CrossingZone, edgeId: number, distance: number, rear: 
   return null;
 }
 
-class LeadHoldTracker {
-  private startedAtSeconds: number | null = null;
-  private longestSeconds = 0;
+class HoldTracker {
+  private leadStartedAtSeconds: number | null = null;
+  private holdStartedAtSeconds: number | null = null;
+  private holdCauses = new Set<string>();
+  private previousSeconds: number | null = null;
+  private longestLead = 0;
+  private longestHold = 0;
+  private longestHoldCause = 'none';
+  private held = 0;
 
   public sample(simulation: RideSimulation): void {
     const governor = simulation.getGovernorState();
     const snapshot = simulation.getSnapshot();
     const nowSeconds = snapshot.window.nowSeconds;
+    const elapsed = this.previousSeconds === null ? 0 : nowSeconds - this.previousSeconds;
+    this.previousSeconds = nowSeconds;
+    const holding = snapshot.isDriving && governor?.holding === true && governor.cause !== null;
 
-    if (!snapshot.isDriving || !governor?.holding || governor.cause !== 'lead') {
-      this.startedAtSeconds = null;
+    if (holding) {
+      this.held += elapsed;
+    }
+
+    if (!holding || !governor?.cause) {
+      this.leadStartedAtSeconds = null;
+      this.holdStartedAtSeconds = null;
+      this.holdCauses = new Set<string>();
 
       return;
     }
 
-    this.startedAtSeconds ??= nowSeconds;
-    this.longestSeconds = Math.max(this.longestSeconds, nowSeconds - this.startedAtSeconds);
+    this.holdStartedAtSeconds ??= nowSeconds;
+    this.holdCauses.add(governor.cause);
+
+    if (nowSeconds - this.holdStartedAtSeconds > this.longestHold) {
+      this.longestHold = nowSeconds - this.holdStartedAtSeconds;
+      this.longestHoldCause = [...this.holdCauses].join('+');
+    }
+
+    if (governor.cause !== 'lead') {
+      this.leadStartedAtSeconds = null;
+
+      return;
+    }
+
+    this.leadStartedAtSeconds ??= nowSeconds;
+    this.longestLead = Math.max(this.longestLead, nowSeconds - this.leadStartedAtSeconds);
   }
 
-  public getLongestSeconds(): number {
-    return this.longestSeconds;
+  public writeTo(stats: IRunStats): void {
+    stats.longestLeadHoldSeconds = this.longestLead;
+    stats.longestHoldSeconds = this.longestHold;
+    stats.longestHoldCause = this.longestHoldCause;
+    stats.heldSeconds = this.held;
   }
 }
 
@@ -269,7 +331,8 @@ class RunMonitor {
   private wasInZone = false;
   private seenFallbacks = 0;
   private previousStopCause: string | null = null;
-  private readonly leadHold = new LeadHoldTracker();
+  private readonly holds = new HoldTracker();
+  private passagesWhenScriptedEntered: number | null = null;
   public scripted: IScriptedCar | null = null;
 
   public constructor(world: World, simulation: RideSimulation, label: string) {
@@ -298,6 +361,10 @@ class RunMonitor {
 
   public getZones(): readonly CrossingZone[] {
     return this.zones;
+  }
+
+  public getPassagesWhenScriptedEntered(): number | null {
+    return this.passagesWhenScriptedEntered;
   }
 
   public step(): void {
@@ -375,8 +442,9 @@ class RunMonitor {
     }
 
     this.previousStopCause = stopCause;
-    this.leadHold.sample(this.simulation);
-    this.stats.longestLeadHoldSeconds = this.leadHold.getLongestSeconds();
+    this.holds.sample(this.simulation);
+    this.holds.writeTo(this.stats);
+    this.noteScriptedEntry();
 
     const fallbackCount = snapshot.driver.fallbackCount;
 
@@ -398,6 +466,18 @@ class RunMonitor {
     this.sampleCrossings(projection.edgeId, projection.distanceAlongEdge, car.speed, governor?.cause === 'yield', npcs);
     this.previousEdgeId = projection.edgeId;
     this.previousFront = front;
+  }
+
+  private noteScriptedEntry(): void {
+    const scripted = this.scripted;
+
+    if (!scripted || this.passagesWhenScriptedEntered !== null) {
+      return;
+    }
+
+    if (this.zones.some((zone) => roadInZone(zone, scripted.edge.id, scripted.distance, npcRearMeters, npcFrontMeters) !== null)) {
+      this.passagesWhenScriptedEntered = this.stats.crossingPassages;
+    }
   }
 
   private sampleStopLines(edgeId: number, front: number, speed: number): void {
@@ -465,7 +545,7 @@ class RunMonitor {
             const road = roadInZone(zone, npc.edgeId, npc.distanceAlongEdge, npcRearMeters + 15, npcFrontMeters);
 
             return road !== null && road !== approachEntry.road;
-          }) || this.scripted !== null;
+          }) || this.scriptedApproaching(zone, approachEntry.road);
 
         if (otherRoadBusy) {
           this.stats.yieldHoldsWhileOtherRoadHeld += 1;
@@ -482,6 +562,16 @@ class RunMonitor {
     this.wasInZone = inZone;
   }
 
+  private scriptedApproaching(zone: CrossingZone, taxiRoad: number): boolean {
+    if (!this.scripted) {
+      return false;
+    }
+
+    const road = roadInZone(zone, this.scripted.edge.id, this.scripted.distance, npcRearMeters + 15, npcFrontMeters);
+
+    return road !== null && road !== taxiRoad;
+  }
+
   private scriptedRoadInZone(zone: CrossingZone, taxiRoad: number): boolean {
     if (!this.scripted) {
       return false;
@@ -493,8 +583,8 @@ class RunMonitor {
   }
 }
 
-function createSimulation(world: World, neural: IControlPolicyDescriptor | null): RideSimulation {
-  const simulation = new RideSimulation(world, { timeScale, traffic: { seed: trafficSeed, vehicleCount } });
+function createSimulation(world: World, neural: IControlPolicyDescriptor | null, count = vehicleCount, seed = trafficSeed): RideSimulation {
+  const simulation = new RideSimulation(world, { timeScale, traffic: { seed, vehicleCount: count } });
 
   if (neural) {
     simulation.setNeuralDescriptor(neural);
@@ -508,6 +598,7 @@ function runPlainRide(world: World, neural: IControlPolicyDescriptor | null, lab
   const monitor = new RunMonitor(world, simulation, label);
   const home = simulation.getSnapshot().home;
   const venue = roadLocationAtNode(world, world.landmark('venue').nodeId);
+  const padding = paddingSeconds(simulation, home, venue);
   const decision = simulation.requestRide(home, venue);
   const stepLimit = Math.round(rideTimeLimitSeconds / physicsStepSeconds);
 
@@ -520,18 +611,46 @@ function runPlainRide(world: World, neural: IControlPolicyDescriptor | null, lab
   const actual = snapshot.window.actualReturnAtSeconds;
   const parked = snapshot.state === 'PARKED_AT_OWNER' && actual !== null;
   record(`${label}: accepted and parks at owner`, decision.accepted && parked, `${decision.reason}; state ${snapshot.state}`);
-  recordPrediction(label, decision.decidedAtSeconds, predicted, actual);
+  recordPrediction(label, decision.decidedAtSeconds, predicted, actual, padding, monitor.getStats().heldSeconds);
 
   return monitor.getStats();
 }
 
-function recordPrediction(label: string, decidedAtSeconds: number, predicted: number | null, actual: number | null): void {
+function paddingSeconds(simulation: RideSimulation, pickup: IRoadLocation, destination: IRoadLocation): number {
+  const traffic = simulation.getTraffic();
+  const graph = simulation.getGraph();
+  const home = simulation.getSnapshot().home;
+  let padding = 0;
+
+  if (!traffic) {
+    return 0;
+  }
+
+  for (const [from, to] of [[home, pickup], [pickup, destination], [destination, home]] as const) {
+    const trip = planTrip(graph, from, to);
+
+    if (trip.kind === 'found') {
+      padding += predictSignalDelaySeconds(graph, trip, (edgeId) => traffic.approachControl(Number(edgeId)));
+    }
+  }
+
+  return padding;
+}
+
+function recordPrediction(label: string, decidedAtSeconds: number, predicted: number | null, actual: number | null, padding: number, heldSeconds: number): void {
   const predictedTrip = predicted === null ? null : predicted - decidedAtSeconds;
   const actualTrip = actual === null ? null : actual - decidedAtSeconds;
+  const freeTrip = predictedTrip === null ? null : predictedTrip - padding;
+  const stallBound = freeTrip === null ? null : freeTrip + heldSeconds + predictionSlackSeconds;
   record(
-    `${label}: no stall (actual <= predicted + ${predictionSlackSeconds} s)`,
-    predictedTrip !== null && actualTrip !== null && actualTrip <= predictedTrip + predictionSlackSeconds,
-    `predicted ${predictedTrip?.toFixed(0) ?? 'n/a'} s incl. signal delay, actual ${actualTrip?.toFixed(0) ?? 'n/a'} s`,
+    `${label}: no stall (actual <= unpadded prediction + governor holds + ${predictionSlackSeconds} s)`,
+    stallBound !== null && actualTrip !== null && actualTrip <= stallBound,
+    `unpadded ${freeTrip?.toFixed(0) ?? 'n/a'} s + held ${heldSeconds.toFixed(0)} s + ${predictionSlackSeconds} s = ${stallBound?.toFixed(0) ?? 'n/a'} s, actual ${actualTrip?.toFixed(0) ?? 'n/a'} s`,
+  );
+  record(
+    `${label}: prediction at most ${maxPredictionOvershootShare * 100}% above actual`,
+    predictedTrip !== null && actualTrip !== null && predictedTrip >= actualTrip - predictionSlackSeconds && predictedTrip <= actualTrip * (1 + maxPredictionOvershootShare),
+    `predicted ${predictedTrip?.toFixed(0) ?? 'n/a'} s incl. ${padding.toFixed(0)} s signal delay, actual ${actualTrip?.toFixed(0) ?? 'n/a'} s`,
   );
 }
 
@@ -582,9 +701,14 @@ function runStopSignRide(world: World, neural: IControlPolicyDescriptor | null, 
   return stats;
 }
 
+function demoPadding(simulation: RideSimulation, world: World): number {
+  return paddingSeconds(simulation, roadLocationAtNode(world, world.landmark('airport').nodeId, 8), roadLocationAtNode(world, world.landmark('venue').nodeId, 8));
+}
+
 function runDemo(world: World, neural: IControlPolicyDescriptor | null, label: string): IRunStats {
   const simulation = createSimulation(world, neural);
   const monitor = new RunMonitor(world, simulation, label);
+  const padding = demoPadding(simulation, world);
   const demo = new DemoScenario(simulation);
   demo.start();
 
@@ -604,7 +728,7 @@ function runDemo(world: World, neural: IControlPolicyDescriptor | null, label: s
   );
 
   if (summary) {
-    recordPrediction(label, summary.firstRide.decision.decidedAtSeconds, summary.firstRide.predictedReturnAtSeconds, summary.firstRide.actualReturnAtSeconds);
+    recordPrediction(label, summary.firstRide.decision.decidedAtSeconds, summary.firstRide.predictedReturnAtSeconds, summary.firstRide.actualReturnAtSeconds, padding, monitor.getStats().heldSeconds);
   }
 
   return monitor.getStats();
@@ -613,12 +737,13 @@ function runDemo(world: World, neural: IControlPolicyDescriptor | null, label: s
 function runBrowserPacedDemo(world: World, neural: IControlPolicyDescriptor | null, label: string): IRunStats {
   const simulation = createSimulation(world, neural);
   const stats = newStats(label);
-  const leadHold = new LeadHoldTracker();
+  const holds = new HoldTracker();
+  const padding = demoPadding(simulation, world);
   const demo = new DemoScenario(simulation);
   const advanceFrame = (): void => {
     simulation.advance(browserFrameRealSeconds);
     stats.steps += 1;
-    leadHold.sample(simulation);
+    holds.sample(simulation);
   };
 
   for (let frame = 0; frame < browserIdleFramesBeforeDemo; frame += 1) {
@@ -632,7 +757,7 @@ function runBrowserPacedDemo(world: World, neural: IControlPolicyDescriptor | nu
     demo.update();
   }
 
-  stats.longestLeadHoldSeconds = leadHold.getLongestSeconds();
+  holds.writeTo(stats);
   const summary = demo.getSummary();
   record(
     `${label}: demo reaches done and parks`,
@@ -641,7 +766,7 @@ function runBrowserPacedDemo(world: World, neural: IControlPolicyDescriptor | nu
   );
 
   if (summary) {
-    recordPrediction(label, summary.firstRide.decision.decidedAtSeconds, summary.firstRide.predictedReturnAtSeconds, summary.firstRide.actualReturnAtSeconds);
+    recordPrediction(label, summary.firstRide.decision.decidedAtSeconds, summary.firstRide.predictedReturnAtSeconds, summary.firstRide.actualReturnAtSeconds, padding, stats.heldSeconds);
   }
 
   return stats;
@@ -664,6 +789,7 @@ function runCrossingYield(world: World, neural: IControlPolicyDescriptor | null,
   let spawned = false;
   let spawnedAtStep = 0;
   let passedAfterSpawn = false;
+  let passagesAtSpawn = 0;
   const stepLimit = Math.round(rideTimeLimitSeconds / physicsStepSeconds);
 
   while (monitor.getStats().steps < stepLimit) {
@@ -691,11 +817,14 @@ function runCrossingYield(world: World, neural: IControlPolicyDescriptor | null,
           };
           spawned = true;
           spawnedAtStep = monitor.getStats().steps;
+          passagesAtSpawn = monitor.getStats().crossingPassages;
         }
       }
     }
 
-    if (spawned && monitor.getStats().crossingPassages > 0) {
+    const passagesWhenEntered = monitor.getPassagesWhenScriptedEntered();
+
+    if (spawned && passagesWhenEntered !== null && monitor.getStats().crossingPassages > Math.max(passagesAtSpawn, passagesWhenEntered)) {
       passedAfterSpawn = true;
     }
 
@@ -714,7 +843,115 @@ function runCrossingYield(world: World, neural: IControlPolicyDescriptor | null,
   record(
     `${label}: robotaxi held short, then proceeded`,
     stats.yieldHoldsWhileOtherRoadHeld >= 1 && passedAfterSpawn,
-    `${stats.yieldHolds} yield holds (${stats.yieldHoldsWhileOtherRoadHeld} with the other road holding), passed crossing ${passedAfterSpawn ? 'yes' : 'no'} ${seconds} s after the scripted car appeared`,
+    `${stats.yieldHolds} yield holds (${stats.yieldHoldsWhileOtherRoadHeld} with the scripted car or an NPC on the other road), scripted car entered the crossing ${monitor.getPassagesWhenScriptedEntered() === null ? 'no' : 'yes'}, robotaxi crossed after it ${passedAfterSpawn ? 'yes' : 'no'} ${seconds} s after the scripted car appeared`,
+  );
+
+  return stats;
+}
+
+function runPhantomJunction(world: World): IRunStats {
+  const label = 'phantom-lead junction';
+  const simulation = createSimulation(world, null, 0);
+  const monitor = new RunMonitor(world, simulation, label);
+  const traffic = simulation.getTraffic();
+  const crossLine = traffic ? stopLinesFrom(world, traffic.signals()).get(phantomJunction.crossEdge) : undefined;
+  const inEdge = world.edgeById(phantomJunction.inEdge);
+
+  if (!crossLine) {
+    record(`${label}: robotaxi does not follow a car waiting at the cross street's line`, false, `no signal head on edge ${phantomJunction.crossEdge}`);
+
+    return monitor.getStats();
+  }
+
+  monitor.scripted = {
+    edge: world.edgeById(phantomJunction.crossEdge),
+    laneOffset: phantomJunction.crossLaneOffset,
+    distance: crossLine.line - npcFrontMeters,
+    speed: 0,
+    exitDistance: Number.POSITIVE_INFINITY,
+  };
+  const decision = simulation.requestRide(
+    { edgeId: String(phantomJunction.inEdge), distanceAlongEdgeMeters: inEdge.length - phantomJunction.approachMeters },
+    { edgeId: String(phantomJunction.outEdge), distanceAlongEdgeMeters: 30 },
+  );
+  const stepLimit = Math.round(rideTimeLimitSeconds / physicsStepSeconds);
+
+  while (decision.accepted && simulation.getSnapshot().state !== 'TRIP_COMPLETED' && monitor.getStats().steps < stepLimit) {
+    monitor.step();
+  }
+
+  const stats = monitor.getStats();
+  record(
+    `${label}: robotaxi does not follow a car waiting at the cross street's line`,
+    simulation.getSnapshot().state === 'TRIP_COMPLETED' && stats.longestLeadHoldSeconds <= phantomMaxLeadHoldSeconds && stats.redEntries === 0,
+    `node 604, edge ${phantomJunction.inEdge} kerb lane past a car stopped at edge ${phantomJunction.crossEdge}'s line: longest lead hold ${stats.longestLeadHoldSeconds.toFixed(1)} s (limit ${phantomMaxLeadHoldSeconds} s), ${stats.redEntries} red entries, state ${simulation.getSnapshot().state}`,
+  );
+
+  return stats;
+}
+
+function checkOffEdgeStopSign(world: World): void {
+  const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
+  const query = { edgeIds: [offEdgeStop.edgeId], edgeId: offEdgeStop.edgeId, distanceAlongEdge: offEdgeStop.distance, laneOffsetMeters: offEdgeStop.laneOffset, horizonMeters: 90 };
+  const outcomes: string[] = [];
+  let released = true;
+
+  for (const placed of [false, true]) {
+    const car: ExternalVehicle = {
+      id: 'robotaxi',
+      x: offEdgeStop.x,
+      y: offEdgeStop.y,
+      heading: offEdgeStop.heading,
+      speed: 0,
+      length: 4.5,
+      width: 1.8,
+      ...(placed ? { routePlacement: { edgeId: offEdgeStop.edgeId, distanceAlongEdge: offEdgeStop.distance, laneOffsetMeters: offEdgeStop.laneOffset } } : {}),
+    };
+    traffic.reset();
+    const first = traffic.lookAhead(query).stopReason;
+    let last = first;
+
+    for (let elapsed = 0; elapsed < offEdgeReleaseSeconds; elapsed += 0.1) {
+      traffic.step(0.1, [car]);
+      last = traffic.lookAhead(query).stopReason;
+    }
+
+    released = released && first === 'stop-sign' && last !== 'stop-sign';
+    outcomes.push(`${placed ? 'with' : 'without'} route placement: ${first} then ${last ?? 'clear'}`);
+  }
+
+  const link = new RobotaxiTrafficLink(world, traffic);
+  const edge = world.edgeById(offEdgeStop.edgeId);
+  const start = edge.points[0] ?? [0, 0];
+  const farOff = link.project({ x: start[0], y: start[1] + farOffRouteMeters, heading: offEdgeStop.heading, speed: 0, steeringAngle: 0 }, [String(offEdgeStop.edgeId)]);
+  record(
+    'off-edge start: a full stop at the stop line releases the stop sign',
+    released && farOff === null,
+    `robotaxi stopped 8.75 m off Market Street at the line for ${offEdgeReleaseSeconds} s, ${outcomes.join('; ')}; projection ${farOffRouteMeters} m off the route ${farOff === null ? 'refused' : 'accepted'}`,
+  );
+}
+
+function runMutualWaitCase(world: World): IRunStats {
+  const label = `mutual wait ${mutualWaitCase.vehicleCount} NPCs`;
+  const simulation = createSimulation(world, null, mutualWaitCase.vehicleCount, mutualWaitCase.seed);
+
+  for (let elapsed = 0; elapsed < mutualWaitCase.idleSeconds; elapsed += physicsStepSeconds) {
+    simulation.advance(advancePerStepSeconds);
+  }
+
+  const monitor = new RunMonitor(world, simulation, label);
+  const decision = simulation.requestRide(simulation.getSnapshot().home, roadLocationAtNode(world, world.landmark('venue').nodeId, 8));
+  const stepLimit = Math.round(rideTimeLimitSeconds / physicsStepSeconds);
+
+  while (decision.accepted && simulation.getSnapshot().state !== 'PARKED_AT_OWNER' && monitor.getStats().steps < stepLimit) {
+    monitor.step();
+  }
+
+  const stats = monitor.getStats();
+  record(
+    `${label}: no hold of ${mutualWaitCase.maxStopSeconds} s or more`,
+    simulation.getSnapshot().state === 'PARKED_AT_OWNER' && stats.longestHoldSeconds < mutualWaitCase.maxStopSeconds,
+    `seed ${mutualWaitCase.seed}, home to venue after ${mutualWaitCase.idleSeconds} s idle (was a 122 s yield for an NPC waiting on the robotaxi in the box before edge 1319): longest hold ${stats.longestHoldSeconds.toFixed(1)} s (${stats.longestHoldCause}), state ${simulation.getSnapshot().state}`,
   );
 
   return stats;
@@ -733,14 +970,17 @@ function main(): void {
     runs.push(runStopSignRide(world, descriptor, `stop-sign ride ${kind}`));
   }
 
-  const leadHoldRuns = [...runs, runBrowserPacedDemo(world, neural, 'demo browser-paced neural')];
+  const holdRuns = [...runs, runBrowserPacedDemo(world, neural, 'demo browser-paced neural')];
+  runs.push(runPhantomJunction(world));
+  runs.push(runMutualWaitCase(world));
+  checkOffEdgeStopSign(world);
 
-  console.log(`\nTraffic on: seed ${trafficSeed}, ${vehicleCount} NPCs, sampled every ${physicsStepSeconds} s physics step\n`);
-  console.log('Run                        steps  overlaps  min ctr  signals  red  stop signs  real stops  crossings  conflicts  yield holds  red stops  lead stops  lead hold  fallbacks');
+  console.log(`\nTraffic on: seed ${trafficSeed}, ${vehicleCount} NPCs (set NPCS or pass a count), sampled every ${physicsStepSeconds} s physics step\n`);
+  console.log('Run                        steps  overlaps  min ctr  signals  red  stop signs  real stops  crossings  conflicts  yield holds  red stops  lead stops  lead hold  any hold  fallbacks');
 
   for (const run of runs) {
     console.log(
-      `${run.label.padEnd(26)} ${String(run.steps).padStart(6)}  ${String(run.overlaps).padStart(8)}  ${run.closestBodyGapMeters.toFixed(2).padStart(6)}m  ${String(run.signalPassages).padStart(7)}  ${String(run.redEntries).padStart(3)}  ${String(run.stopSignPassages).padStart(10)}  ${String(run.realStops).padStart(10)}  ${String(run.crossingPassages).padStart(9)}  ${String(run.crossingConflicts).padStart(9)}  ${String(run.yieldHolds).padStart(11)}  ${String(run.redStops).padStart(9)}  ${String(run.leadStops).padStart(10)}  ${run.longestLeadHoldSeconds.toFixed(1).padStart(8)}s  ${String(run.fallbacks.length).padStart(9)}`,
+      `${run.label.padEnd(26)} ${String(run.steps).padStart(6)}  ${String(run.overlaps).padStart(8)}  ${run.closestBodyGapMeters.toFixed(2).padStart(6)}m  ${String(run.signalPassages).padStart(7)}  ${String(run.redEntries).padStart(3)}  ${String(run.stopSignPassages).padStart(10)}  ${String(run.realStops).padStart(10)}  ${String(run.crossingPassages).padStart(9)}  ${String(run.crossingConflicts).padStart(9)}  ${String(run.yieldHolds).padStart(11)}  ${String(run.redStops).padStart(9)}  ${String(run.leadStops).padStart(10)}  ${run.longestLeadHoldSeconds.toFixed(1).padStart(8)}s  ${run.longestHoldSeconds.toFixed(1).padStart(7)}s  ${String(run.fallbacks.length).padStart(9)}`,
     );
   }
 
@@ -764,11 +1004,17 @@ function main(): void {
     total((run) => run.crossingConflicts) === 0 && total((run) => run.crossingPassages) > 0,
     `${total((run) => run.crossingPassages)} crossing passages, ${total((run) => run.crossingConflicts)} shared samples`,
   );
-  const longestLeadHold = leadHoldRuns.reduce((longest, run) => (run.longestLeadHoldSeconds > longest.longestLeadHoldSeconds ? run : longest));
+  const longestLeadHold = holdRuns.reduce((longest, run) => (run.longestLeadHoldSeconds > longest.longestLeadHoldSeconds ? run : longest));
   record(
     `robotaxi never held behind a lead vehicle for ${maxLeadHoldSeconds} s or more`,
     longestLeadHold.longestLeadHoldSeconds < maxLeadHoldSeconds,
-    `longest continuous lead hold ${longestLeadHold.longestLeadHoldSeconds.toFixed(1)} s sim (${longestLeadHold.label}) across ${leadHoldRuns.length} traffic-on runs`,
+    `longest continuous lead hold ${longestLeadHold.longestLeadHoldSeconds.toFixed(1)} s sim (${longestLeadHold.label}) across ${holdRuns.length} traffic-on runs`,
+  );
+  const longestHold = holdRuns.reduce((longest, run) => (run.longestHoldSeconds > longest.longestHoldSeconds ? run : longest));
+  record(
+    `robotaxi never held for ${maxHoldSeconds} s or more by any cause`,
+    longestHold.longestHoldSeconds < maxHoldSeconds,
+    `longest continuous hold ${longestHold.longestHoldSeconds.toFixed(1)} s sim (${longestHold.longestHoldCause}, ${longestHold.label}); limit is one 41.5 s red plus one more 75 s cycle for a queue that misses a green`,
   );
   const fallbacks = runs.flatMap((run) => run.fallbacks.map((reason) => `${run.label}: ${reason}`));
   record('zero safety fallbacks with traffic on', fallbacks.length === 0, fallbacks.length === 0 ? `0 fallbacks; governor held on ${total((run) => run.governorHoldSteps)} steps` : fallbacks.join('; '));
