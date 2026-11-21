@@ -101,6 +101,7 @@ const phantomMaxLeadHoldSeconds = 5;
 const phantomCrossLaneOffsets = [3.5, 7];
 const crossingObstacleCase = { inEdge: 1469, outEdge: 1471, approachMeters: 60, offsetsMeters: [2.5, 3.0, 3.3], anglesDegrees: [60, 90], extraSeconds: 90 };
 const crossingObstacleId = 'stalled-crossing-car';
+const wrongWay = { edgesToTest: 20, clearOfEndsMeters: 30, farRouteEdgeId: 0 };
 const predictionSweep = { idleSeconds: [0, 22.5, 30, 52.5] };
 const yieldRelease = { lineMeters: 20, limitSeconds: 120, stepSeconds: 0.02, interruptAfterReleaseSeconds: 0.5, interruptSeconds: 15 };
 const yieldBlockerCheck = { otherId: 'priority-car', creditSeconds: 1.5, movingSpeedMps: 6 };
@@ -1154,6 +1155,64 @@ function checkStopLineSetbacks(world: World): void {
   );
 }
 
+function checkWrongWayPlacement(world: World): void {
+  const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
+  const link = new RobotaxiTrafficLink(world, traffic);
+  const candidates = world.data.edges.filter(
+    (edge) => edge.oppositeEdgeId === undefined && edge.length > 2 * wrongWay.clearOfEndsMeters && traffic.approachControl(edge.id) === 'signals',
+  );
+  const placed: string[] = [];
+  let tested = 0;
+
+  for (const edge of candidates.slice(0, wrongWay.edgesToTest)) {
+    const pose = poseAlong(edge, edge.length / 2, 0);
+    const reversed = pose.heading + Math.PI;
+    const crossing = world.data.edges.some((other) => other.id !== edge.id && projectLateral(other.points, pose.x, pose.y) < other.width / 2 + 3);
+
+    const vehicle = { x: pose.x, y: pose.y, heading: reversed, speed: 5, steeringAngle: 0 };
+    const route = [String(wrongWay.farRouteEdgeId)];
+
+    if (crossing || link.project(vehicle, route) !== null) {
+      continue;
+    }
+
+    tested += 1;
+    const placement = traffic.locate(pose.x, pose.y, reversed);
+    const situation = link.sense(vehicle, route);
+
+    if (placement || situation) {
+      placed.push(`${edge.id} (${placement ? `placed on ${placement.edgeId}` : 'no placement'}, ${situation?.stopReason ?? 'no stop'})`);
+    }
+  }
+
+  record(
+    'robotaxi facing against a one-way street is not placed on it',
+    tested > 0 && placed.length === 0,
+    `${tested} one-way signalised edges, robotaxi at mid-edge facing the wrong way with its route out of reach: ${placed.length === 0 ? 'no placement, no look-ahead' : placed.join('; ')}`,
+  );
+}
+
+function projectLateral(points: readonly Point[], x: number, y: number): number {
+  let best = Number.POSITIVE_INFINITY;
+
+  for (let index = 1; index < points.length; index += 1) {
+    const start = points[index - 1];
+    const end = points[index];
+
+    if (!start || !end) {
+      continue;
+    }
+
+    const segmentX = end[0] - start[0];
+    const segmentY = end[1] - start[1];
+    const lengthSquared = segmentX * segmentX + segmentY * segmentY;
+    const fraction = lengthSquared < 1e-9 ? 0 : Math.min(1, Math.max(0, ((x - start[0]) * segmentX + (y - start[1]) * segmentY) / lengthSquared));
+    best = Math.min(best, Math.hypot(x - start[0] - segmentX * fraction, y - start[1] - segmentY * fraction));
+  }
+
+  return best;
+}
+
 function checkOffEdgeStopSign(world: World): void {
   const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
   const query = { edgeIds: [offEdgeStop.edgeId], edgeId: offEdgeStop.edgeId, distanceAlongEdge: offEdgeStop.distance, laneOffsetMeters: offEdgeStop.laneOffset, horizonMeters: 90 };
@@ -1240,6 +1299,7 @@ function main(): void {
   checkOffEdgeStopSign(world);
   checkCrossingObstacles(world);
   checkStopLineSetbacks(world);
+  checkWrongWayPlacement(world);
   checkYieldRelease(world);
   checkPredictionPhaseSweep(world);
 

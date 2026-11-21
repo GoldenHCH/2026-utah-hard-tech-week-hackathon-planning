@@ -416,7 +416,7 @@ export class TrafficSystem {
   }
 
   public locate(x: number, y: number, heading: number): NetworkPlacement | null {
-    const projection = projectOntoNetwork(this._network, x, y, heading, true) ?? projectOntoNetwork(this._network, x, y, heading, false);
+    const projection = projectOntoNetwork(this._network, x, y, heading, true);
     const edge = projection ? this._network.edges[projection.edgeIndex] : undefined;
 
     if (!projection || !edge) {
