@@ -45,13 +45,14 @@ export interface IRideDriverConfig {
   returnBufferSeconds: number;
   vehicleParameters: IVehicleParameters;
   controlPolicy: ControlPolicy;
-  predictExtraDelaySeconds: (trip: ITripFound) => number;
+  predictExtraDelaySeconds: (trip: ITripFound, departAtSeconds: number, path: IDrivablePath, profile: ISpeedProfile) => number;
 }
 
 export interface ILegPrediction {
   toPickupSeconds: number;
   toDestinationSeconds: number;
   toOwnerSeconds: number;
+  extraDelaySeconds: number;
 }
 
 export interface IRideDecision {
@@ -86,6 +87,7 @@ interface IActiveLeg {
   destination: IRoadLocation;
   destinationPose: IPose;
   predictedSeconds: number;
+  extraDelaySeconds: number;
 }
 
 interface IRequestEvaluation {
@@ -251,9 +253,13 @@ export class RideDriver {
     request: IRideRequest,
     latestSafeReturnAtSeconds: number,
   ): IRequestEvaluation {
-    const pickupLeg = this.planLeg(this.currentLocation, request.pickup, this.vehicle.speed);
-    const destinationLeg = this.planLeg(request.pickup, request.destination, 0);
-    const homeLeg = this.planLeg(request.destination, this.config.ownerHome, 0);
+    const pickupLeg = this.planLeg(this.currentLocation, request.pickup, this.vehicle.speed, this.timeSeconds);
+    const destinationLeg =
+      typeof pickupLeg === 'string' ? pickupLeg : this.planLeg(request.pickup, request.destination, 0, this.timeSeconds + pickupLeg.predictedSeconds + this.config.boardingWaitSeconds);
+    const homeLeg =
+      typeof pickupLeg === 'string' || typeof destinationLeg === 'string'
+        ? destinationLeg
+        : this.planLeg(request.destination, this.config.ownerHome, 0, this.timeSeconds + pickupLeg.predictedSeconds + this.config.boardingWaitSeconds + destinationLeg.predictedSeconds);
     const baseDecision = {
       requestId: request.id,
       decidedAtSeconds: this.timeSeconds,
@@ -273,6 +279,7 @@ export class RideDriver {
       toPickupSeconds: pickupLeg.predictedSeconds,
       toDestinationSeconds: destinationLeg.predictedSeconds,
       toOwnerSeconds: homeLeg.predictedSeconds,
+      extraDelaySeconds: pickupLeg.extraDelaySeconds + destinationLeg.extraDelaySeconds + homeLeg.extraDelaySeconds,
     };
     const predictedReturnAtSeconds =
       this.timeSeconds +
@@ -321,7 +328,7 @@ export class RideDriver {
     return `would cut into the ${bufferMinutes} min return buffer by ${minutesIntoBuffer} min`;
   }
 
-  private planLeg(from: IRoadLocation, to: IRoadLocation, startSpeedMps: number): IActiveLeg | string {
+  private planLeg(from: IRoadLocation, to: IRoadLocation, startSpeedMps: number, departAtSeconds: number): IActiveLeg | string {
     const trip = planTrip(this.config.graph, from, to);
 
     if (trip.kind === 'unreachable') {
@@ -331,6 +338,7 @@ export class RideDriver {
     const lanePath = buildTripLanePath(this.config.graph, trip);
     const path = lanePath.path;
     const profile = buildSpeedProfile(path, startSpeedMps, { maxSpeedMps: this.config.vehicleParameters.maxSpeed });
+    const extraDelaySeconds = this.config.predictExtraDelaySeconds(trip, departAtSeconds, path, profile);
 
     return {
       edgeIds: trip.edgeIds,
@@ -340,12 +348,13 @@ export class RideDriver {
       tracking: { nearestIndex: 0 },
       destination: to,
       destinationPose: poseAtLocation(this.config.graph, to),
-      predictedSeconds: predictTravelTimeSeconds(path, profile) + this.config.predictExtraDelaySeconds(trip),
+      predictedSeconds: predictTravelTimeSeconds(path, profile) + extraDelaySeconds,
+      extraDelaySeconds,
     };
   }
 
   private startLeg(destination: IRoadLocation, drivingState: RideState): void {
-    const leg = this.planLeg(this.currentLocation, destination, this.vehicle.speed);
+    const leg = this.planLeg(this.currentLocation, destination, this.vehicle.speed, this.timeSeconds);
 
     if (typeof leg === 'string') {
       this.activeLeg = null;

@@ -171,6 +171,7 @@ const waitingOnExternalMetres = 15;
 const narrowRoadMetres = 4;
 const externalDeadlockSeconds = 20;
 const leadMemorySeconds = 0.5;
+const signalScanSeconds = 0.25;
 
 export class TrafficSystem {
   private readonly _network: RoadNetwork;
@@ -375,6 +376,43 @@ export class TrafficSystem {
     }
 
     return control.kind;
+  }
+
+  public isPermissiveTurn(edgeId: number, nextEdgeId: number): boolean {
+    const edge = this._edgeById(edgeId);
+    const next = this._edgeById(nextEdgeId);
+    const control = edge ? this._signals.controls[edge.index] : undefined;
+
+    if (!edge || !next || control?.kind !== 'signals' || next.index === edge.oppositeIndex) {
+      return false;
+    }
+
+    const movement = this._junctions.movements[findMovement(this._junctions, edge.index, 0, next.index)];
+
+    return movement?.turn === 'left' || movement?.turn === 'u-turn';
+  }
+
+  public timeSeconds(): number {
+    return this._time;
+  }
+
+  public secondsUntilGreen(edgeId: number, atSeconds: number): number {
+    const edge = this._edgeById(edgeId);
+    const control = edge ? this._signals.controls[edge.index] : undefined;
+    const intersection = edge ? this._signals.intersections[edge.toIndex] : undefined;
+    const clock = intersection ? this._signals.clocks[intersection.clockIndex] : undefined;
+
+    if (!control || control.kind !== 'signals' || !clock) {
+      return 0;
+    }
+
+    for (let waited = 0; waited <= clock.cycle; waited += signalScanSeconds) {
+      if (phaseAt(clock, control.phaseGroup, atSeconds + waited) === 'green') {
+        return waited;
+      }
+    }
+
+    return clock.cycle;
   }
 
   public locate(x: number, y: number, heading: number): NetworkPlacement | null {

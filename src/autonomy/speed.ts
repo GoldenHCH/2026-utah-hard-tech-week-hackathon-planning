@@ -104,6 +104,18 @@ export function predictTravelTimeSeconds(path: IDrivablePath, profile: ISpeedPro
   return totalSeconds;
 }
 
+export function cumulativeTravelSeconds(profile: ISpeedProfile): number[] {
+  const seconds = [0];
+
+  for (let i = 0; i < profile.distancesMeters.length - 1; i++) {
+    const stepMeters = (profile.distancesMeters[i + 1] ?? 0) - (profile.distancesMeters[i] ?? 0);
+    const averageSpeed = ((profile.targetSpeedsMps[i] ?? 0) + (profile.targetSpeedsMps[i + 1] ?? 0)) / 2;
+    seconds.push((seconds[i] ?? 0) + stepMeters / Math.max(averageSpeed, predictionFloorSpeedMps));
+  }
+
+  return seconds;
+}
+
 export function speedAtDistance(profile: ISpeedProfile, distanceMeters: number): number {
   const distances = profile.distancesMeters;
 

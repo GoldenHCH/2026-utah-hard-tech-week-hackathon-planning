@@ -5,10 +5,11 @@ import { createSafeguardedPolicy } from '../autonomy/learned/safety';
 import type { DriverKind, IControlPolicyDescriptor, IDriverStatus, ISafeguardedPolicy } from '../autonomy/learned/types';
 import { RideDriver } from '../autonomy/ride';
 import { predictSignalDelaySeconds } from '../autonomy/signal-delay';
+import type { ISignalTimingOracle } from '../autonomy/signal-delay';
 import { createTrafficGovernor } from '../autonomy/traffic-governor';
 import type { ITrafficGovernor, ITrafficGovernorState } from '../autonomy/traffic-governor';
 import type { IRideDecision, ITimelineEntry, RideState } from '../autonomy/ride';
-import type { IRoadGraph, IRoadLocation, ITripFound } from '../autonomy/types';
+import type { IDrivablePath, IRoadGraph, IRoadLocation, ISpeedProfile, ITripFound } from '../autonomy/types';
 import { createTrafficSystem } from '../simulation/traffic';
 import type { TrafficSystem } from '../simulation/traffic';
 import type { CarState, Point } from '../simulation/types';
@@ -339,8 +340,23 @@ export class RideSimulation {
       boardingWaitSeconds: this.options.boardingWaitSeconds,
       returnBufferSeconds: this.options.returnBufferSeconds,
       controlPolicy: this.governor?.policy ?? basePolicy,
-      ...(traffic ? { predictExtraDelaySeconds: (trip: ITripFound) => predictSignalDelaySeconds(this.graph, trip, (edgeId) => traffic.approachControl(Number(edgeId))) } : {}),
+      ...(traffic
+        ? {
+            predictExtraDelaySeconds: (trip: ITripFound, departAtSeconds: number, path: IDrivablePath, profile: ISpeedProfile) =>
+              predictSignalDelaySeconds(this.graph, trip, path, profile, this.signalTimingOracle(traffic), departAtSeconds),
+          }
+        : {}),
     });
+  }
+
+  private signalTimingOracle(traffic: TrafficSystem): ISignalTimingOracle {
+    const trafficOffsetSeconds = traffic.timeSeconds() + this.trafficAccumulatorSeconds - this.driver.getTimeSeconds();
+
+    return {
+      controlAt: (edgeId) => traffic.approachControl(Number(edgeId)),
+      secondsUntilGreen: (edgeId, atSeconds) => traffic.secondsUntilGreen(Number(edgeId), atSeconds + trafficOffsetSeconds),
+      isPermissiveTurn: (edgeId, nextEdgeId) => traffic.isPermissiveTurn(Number(edgeId), Number(nextEdgeId)),
+    };
   }
 
   private restoreStartClock(): void {

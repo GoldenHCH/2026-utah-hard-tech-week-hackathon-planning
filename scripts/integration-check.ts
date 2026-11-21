@@ -1,12 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { createNeuralPolicy, validateDrivingPolicyModel } from '../src/autonomy/learned/policy';
 import type { IControlPolicyDescriptor } from '../src/autonomy/learned/types';
-import { planTrip } from '../src/autonomy/planner';
-import { predictSignalDelaySeconds } from '../src/autonomy/signal-delay';
 import { createTrafficGovernor, defaultTrafficGovernorParameters } from '../src/autonomy/traffic-governor';
 import type { ControlPolicy } from '../src/autonomy/learned/types';
 import { defaultVehicleParameters } from '../src/autonomy/types';
-import type { IRoadLocation } from '../src/autonomy/types';
 import { DemoScenario } from '../src/integration/demo-scenario';
 import { RideSimulation } from '../src/integration/ride-simulation';
 import { RobotaxiTrafficLink } from '../src/integration/traffic-link';
@@ -102,6 +99,7 @@ const phantomMaxLeadHoldSeconds = 5;
 const phantomCrossLaneOffsets = [3.5, 7];
 const crossingObstacleCase = { inEdge: 1469, outEdge: 1471, approachMeters: 60, offsetsMeters: [2.5, 3.0, 3.3], anglesDegrees: [60, 90], extraSeconds: 90 };
 const crossingObstacleId = 'stalled-crossing-car';
+const predictionSweep = { idleSeconds: [0, 22.5, 30, 52.5] };
 const yieldRelease = { lineMeters: 20, limitSeconds: 120, stepSeconds: 0.02, interruptAfterReleaseSeconds: 0.5, interruptSeconds: 15 };
 const yieldBlockerCheck = { otherId: 'priority-car', creditSeconds: 1.5, movingSpeedMps: 6 };
 const offEdgeStop = { edgeId: 56, x: -106.3, y: -353.8, heading: Math.PI, distance: 216.71, laneOffset: 8.75 };
@@ -610,8 +608,8 @@ function runPlainRide(world: World, neural: IControlPolicyDescriptor | null, lab
   const monitor = new RunMonitor(world, simulation, label);
   const home = simulation.getSnapshot().home;
   const venue = roadLocationAtNode(world, world.landmark('venue').nodeId);
-  const padding = paddingSeconds(simulation, home, venue);
   const decision = simulation.requestRide(home, venue);
+  const padding = decision.legs?.extraDelaySeconds ?? 0;
   const stepLimit = Math.round(rideTimeLimitSeconds / physicsStepSeconds);
 
   while (simulation.getSnapshot().state !== 'PARKED_AT_OWNER' && monitor.getStats().steps < stepLimit) {
@@ -628,27 +626,6 @@ function runPlainRide(world: World, neural: IControlPolicyDescriptor | null, lab
   return monitor.getStats();
 }
 
-function paddingSeconds(simulation: RideSimulation, pickup: IRoadLocation, destination: IRoadLocation): number {
-  const traffic = simulation.getTraffic();
-  const graph = simulation.getGraph();
-  const home = simulation.getSnapshot().home;
-  let padding = 0;
-
-  if (!traffic) {
-    return 0;
-  }
-
-  for (const [from, to] of [[home, pickup], [pickup, destination], [destination, home]] as const) {
-    const trip = planTrip(graph, from, to);
-
-    if (trip.kind === 'found') {
-      padding += predictSignalDelaySeconds(graph, trip, (edgeId) => traffic.approachControl(Number(edgeId)));
-    }
-  }
-
-  return padding;
-}
-
 function recordPrediction(label: string, decidedAtSeconds: number, predicted: number | null, actual: number | null, padding: number, heldSeconds: number): void {
   const predictedTrip = predicted === null ? null : predicted - decidedAtSeconds;
   const actualTrip = actual === null ? null : actual - decidedAtSeconds;
@@ -660,9 +637,52 @@ function recordPrediction(label: string, decidedAtSeconds: number, predicted: nu
     `unpadded ${freeTrip?.toFixed(0) ?? 'n/a'} s + held ${heldSeconds.toFixed(0)} s + ${predictionSlackSeconds} s = ${stallBound?.toFixed(0) ?? 'n/a'} s, actual ${actualTrip?.toFixed(0) ?? 'n/a'} s`,
   );
   record(
-    `${label}: prediction at most ${maxPredictionOvershootShare * 100}% above actual`,
-    predictedTrip !== null && actualTrip !== null && predictedTrip >= actualTrip - predictionSlackSeconds && predictedTrip <= actualTrip * (1 + maxPredictionOvershootShare),
-    `predicted ${predictedTrip?.toFixed(0) ?? 'n/a'} s incl. ${padding.toFixed(0)} s signal delay, actual ${actualTrip?.toFixed(0) ?? 'n/a'} s`,
+    `${label}: back no later than predicted, prediction at most ${maxPredictionOvershootShare * 100}% above actual`,
+    predictedTrip !== null && actualTrip !== null && actualTrip <= predictedTrip && predictedTrip <= actualTrip * (1 + maxPredictionOvershootShare),
+    `predicted ${predictedTrip?.toFixed(0) ?? 'n/a'} s incl. ${padding.toFixed(0)} s signal allowance, actual ${actualTrip?.toFixed(0) ?? 'n/a'} s`,
+  );
+}
+
+function checkPredictionPhaseSweep(world: World): void {
+  const outcomes: string[] = [];
+  let late = 0;
+  let overshoot = 0;
+
+  for (const idleSeconds of predictionSweep.idleSeconds) {
+    const simulation = createSimulation(world, null);
+
+    for (let elapsed = 0; elapsed < idleSeconds; elapsed += physicsStepSeconds) {
+      simulation.advance(advancePerStepSeconds);
+    }
+
+    const decision = simulation.requestRide(simulation.getSnapshot().home, roadLocationAtNode(world, world.landmark('airport').nodeId, 8));
+    const stepLimit = Math.round(rideTimeLimitSeconds / physicsStepSeconds);
+    let steps = 0;
+
+    while (decision.accepted && simulation.getSnapshot().state !== 'PARKED_AT_OWNER' && steps < stepLimit) {
+      simulation.advance(advancePerStepSeconds);
+      steps += 1;
+    }
+
+    const window = simulation.getSnapshot().window;
+    const predicted = window.predictedReturnAtSeconds === null ? Number.NaN : window.predictedReturnAtSeconds - decision.decidedAtSeconds;
+    const actual = window.actualReturnAtSeconds === null ? Number.NaN : window.actualReturnAtSeconds - decision.decidedAtSeconds;
+
+    if (!(actual <= predicted)) {
+      late += 1;
+    }
+
+    if (!(predicted <= actual * (1 + maxPredictionOvershootShare))) {
+      overshoot += 1;
+    }
+
+    outcomes.push(`start +${idleSeconds} s: predicted ${predicted.toFixed(0)} s, actual ${actual.toFixed(0)} s`);
+  }
+
+  record(
+    `home to airport at ${predictionSweep.idleSeconds.length} signal phases: back no later than predicted, at most ${maxPredictionOvershootShare * 100}% above`,
+    late === 0 && overshoot === 0,
+    `${late} late, ${overshoot} over; ${outcomes.join('; ')}`,
   );
 }
 
@@ -713,14 +733,9 @@ function runStopSignRide(world: World, neural: IControlPolicyDescriptor | null, 
   return stats;
 }
 
-function demoPadding(simulation: RideSimulation, world: World): number {
-  return paddingSeconds(simulation, roadLocationAtNode(world, world.landmark('airport').nodeId, 8), roadLocationAtNode(world, world.landmark('venue').nodeId, 8));
-}
-
 function runDemo(world: World, neural: IControlPolicyDescriptor | null, label: string): IRunStats {
   const simulation = createSimulation(world, neural);
   const monitor = new RunMonitor(world, simulation, label);
-  const padding = demoPadding(simulation, world);
   const demo = new DemoScenario(simulation);
   demo.start();
 
@@ -740,7 +755,7 @@ function runDemo(world: World, neural: IControlPolicyDescriptor | null, label: s
   );
 
   if (summary) {
-    recordPrediction(label, summary.firstRide.decision.decidedAtSeconds, summary.firstRide.predictedReturnAtSeconds, summary.firstRide.actualReturnAtSeconds, padding, monitor.getStats().heldSeconds);
+    recordPrediction(label, summary.firstRide.decision.decidedAtSeconds, summary.firstRide.predictedReturnAtSeconds, summary.firstRide.actualReturnAtSeconds, summary.firstRide.decision.legs?.extraDelaySeconds ?? 0, monitor.getStats().heldSeconds);
   }
 
   return monitor.getStats();
@@ -750,7 +765,6 @@ function runBrowserPacedDemo(world: World, neural: IControlPolicyDescriptor | nu
   const simulation = createSimulation(world, neural);
   const stats = newStats(label);
   const holds = new HoldTracker();
-  const padding = demoPadding(simulation, world);
   const demo = new DemoScenario(simulation);
   const advanceFrame = (): void => {
     simulation.advance(browserFrameRealSeconds);
@@ -778,7 +792,7 @@ function runBrowserPacedDemo(world: World, neural: IControlPolicyDescriptor | nu
   );
 
   if (summary) {
-    recordPrediction(label, summary.firstRide.decision.decidedAtSeconds, summary.firstRide.predictedReturnAtSeconds, summary.firstRide.actualReturnAtSeconds, padding, stats.heldSeconds);
+    recordPrediction(label, summary.firstRide.decision.decidedAtSeconds, summary.firstRide.predictedReturnAtSeconds, summary.firstRide.actualReturnAtSeconds, summary.firstRide.decision.legs?.extraDelaySeconds ?? 0, stats.heldSeconds);
   }
 
   return stats;
@@ -1188,6 +1202,7 @@ function main(): void {
   checkOffEdgeStopSign(world);
   checkCrossingObstacles(world);
   checkYieldRelease(world);
+  checkPredictionPhaseSweep(world);
 
   console.log(`\nTraffic on: seed ${trafficSeed}, ${vehicleCount} NPCs (set NPCS or pass a count), sampled every ${physicsStepSeconds} s physics step\n`);
   console.log('Run                        steps  overlaps  min ctr  signals  red  stop signs  real stops  crossings  conflicts  yield holds  red stops  lead stops  lead hold  any hold  fallbacks');
