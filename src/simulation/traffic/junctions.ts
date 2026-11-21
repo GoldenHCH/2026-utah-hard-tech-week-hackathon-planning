@@ -30,6 +30,8 @@ export interface CrossingEntry {
   road: number;
   hold: number;
   clear: number;
+  enter: number;
+  exit: number;
 }
 
 export interface Crossing {
@@ -45,6 +47,8 @@ export interface JunctionGeometry {
   boxRadius: number[];
   endZone: number[];
   startZone: number[];
+  holdSetback: number[];
+  waitOverlap: boolean[];
   movements: Movement[];
   movementsByNode: number[][];
   movementKeys: Map<number, number>;
@@ -58,9 +62,15 @@ export const centreOffsetMetres = 1.25;
 export const frontReachMetres = 3.5;
 export const conflictMetres = 3.4;
 export const exitClearMetres = 1.5;
+export const bodyHalfLengthMetres = 2.25;
+export const bodyHalfWidthMetres = 0.9;
+export const obstacleMarginMetres = 0.3;
 
 const sampleSpacingMetres = 0.5;
-const holdClearanceMetres = 3.0;
+export const holdClearanceMetres = 3.0;
+const holdSetbackMarginMetres = 0.3;
+const setbackStepMetres = 0.05;
+const setbackCoarseStepMetres = 0.25;
 const collinearRadians = (30 * Math.PI) / 180;
 const zoneShareOfEdge = 0.9;
 const maximumBlendMetres = 14;
@@ -217,6 +227,65 @@ export function sweepNear(movement: Movement, x: number, y: number, radius: numb
   return false;
 }
 
+export function sweepBodyGap(movement: Movement, x: number, y: number, heading: number): number {
+  const reach = 2 * Math.hypot(bodyHalfLengthMetres, bodyHalfWidthMetres);
+  let gap = Number.POSITIVE_INFINITY;
+
+  if (x < movement.minX - reach - 1 || x > movement.maxX + reach + 1 || y < movement.minY - reach - 1 || y > movement.maxY + reach + 1) {
+    return gap;
+  }
+
+  const count = movement.sweepX.length;
+
+  for (let index = 0; index < count; index += 1) {
+    const sx = movement.sweepX[index] ?? 0;
+    const sy = movement.sweepY[index] ?? 0;
+
+    if (Math.abs(sx - x) > reach + gap || Math.abs(sy - y) > reach + gap) {
+      continue;
+    }
+
+    const before = Math.max(0, index - 1);
+    const after = Math.min(count - 1, index + 1);
+    const sweepHeading = Math.atan2((movement.sweepY[after] ?? sy) - (movement.sweepY[before] ?? sy), (movement.sweepX[after] ?? sx) - (movement.sweepX[before] ?? sx));
+    gap = Math.min(gap, bodyGap(sx, sy, sweepHeading, x, y, heading));
+  }
+
+  return gap;
+}
+
+export function bodyGap(firstX: number, firstY: number, firstHeading: number, secondX: number, secondY: number, secondHeading: number): number {
+  return boxGap(firstX, firstY, firstHeading, bodyHalfLengthMetres, bodyHalfWidthMetres, secondX, secondY, secondHeading, bodyHalfLengthMetres, bodyHalfWidthMetres);
+}
+
+export function boxGap(
+  firstX: number,
+  firstY: number,
+  firstHeading: number,
+  firstHalfLength: number,
+  firstHalfWidth: number,
+  secondX: number,
+  secondY: number,
+  secondHeading: number,
+  secondHalfLength: number,
+  secondHalfWidth: number,
+): number {
+  const firstCos = Math.cos(firstHeading);
+  const firstSin = Math.sin(firstHeading);
+  const secondCos = Math.cos(secondHeading);
+  const secondSin = Math.sin(secondHeading);
+  const dx = secondX - firstX;
+  const dy = secondY - firstY;
+  const alongCos = Math.abs(firstCos * secondCos + firstSin * secondSin);
+  const alongSin = Math.abs(firstCos * secondSin - firstSin * secondCos);
+  const onFirstLength = Math.abs(dx * firstCos + dy * firstSin) - firstHalfLength - secondHalfLength * alongCos - secondHalfWidth * alongSin;
+  const onFirstWidth = Math.abs(-dx * firstSin + dy * firstCos) - firstHalfWidth - secondHalfLength * alongSin - secondHalfWidth * alongCos;
+  const onSecondLength = Math.abs(dx * secondCos + dy * secondSin) - secondHalfLength - firstHalfLength * alongCos - firstHalfWidth * alongSin;
+  const onSecondWidth = Math.abs(-dx * secondSin + dy * secondCos) - secondHalfWidth - firstHalfLength * alongSin - firstHalfWidth * alongCos;
+
+  return Math.max(onFirstLength, onFirstWidth, onSecondLength, onSecondWidth);
+}
+
 export function buildJunctionGeometry(network: RoadNetwork, junctionOverride?: (node: NodeGeometry, roads: number) => boolean): JunctionGeometry {
   const roadCount = network.nodes.map((node) => undirectedRoadCount(network, node));
   const junction = network.nodes.map((node) => {
@@ -297,6 +366,8 @@ export function buildJunctionGeometry(network: RoadNetwork, junctionOverride?: (
     boxRadius: new Array<number>(network.nodes.length).fill(0),
     endZone,
     startZone,
+    holdSetback: new Array<number>(network.edges.length).fill(0),
+    waitOverlap: new Array<boolean>(network.edges.length).fill(false),
     movements: [],
     movementsByNode: network.nodes.map(() => []),
     movementKeys: new Map<number, number>(),
@@ -340,6 +411,23 @@ export function buildJunctionGeometry(network: RoadNetwork, junctionOverride?: (
   }
 
   for (const node of network.nodes) {
+    if (!junction[node.index]) {
+      continue;
+    }
+
+    for (const approachIndex of node.incoming) {
+      const approach = network.edges[approachIndex];
+
+      if (approach) {
+        const setback = holdSetbackFor(geometry, approach);
+        const stopLine = approach.length - (geometry.endZone[approachIndex] ?? 0) - setback;
+        geometry.holdSetback[approachIndex] = setback;
+        geometry.waitOverlap[approachIndex] = holdClearance(geometry, approach, holdRearDistance(stopLine)).downstream < obstacleMarginMetres;
+      }
+    }
+  }
+
+  for (const node of network.nodes) {
     let radius = 0;
 
     for (const edgeIndex of node.incoming) {
@@ -362,6 +450,103 @@ export function holdRearDistance(stopLine: number): number {
   const frontReach = Math.min(frontReachMetres, roomAhead);
 
   return Math.max(0.2, stopLine - frontReach);
+}
+
+export interface HoldClearance {
+  downstream: number;
+  upstream: number;
+}
+
+export function holdClearance(geometry: JunctionGeometry, approach: EdgeGeometry, rear: number): HoldClearance {
+  let downstream = Number.POSITIVE_INFINITY;
+  let upstream = Number.POSITIVE_INFINITY;
+
+  for (let lane = 0; lane < approach.laneOffsets.length; lane += 1) {
+    const pose = poseWithOffset(approach, rear, laneOffsetOf(approach, lane));
+    const cx = pose.x + Math.cos(pose.heading) * centreOffsetMetres;
+    const cy = pose.y + Math.sin(pose.heading) * centreOffsetMetres;
+    downstream = Math.min(
+      downstream,
+      nearestSweptGap(geometry, approach.toIndex, cx, cy, pose.heading, (movement) => movement.fromEdge === approach.index || movement.toEdge === approach.oppositeIndex),
+    );
+    upstream = Math.min(
+      upstream,
+      nearestSweptGap(geometry, approach.fromIndex, cx, cy, pose.heading, (movement) => movement.toEdge === approach.index || movement.fromEdge === approach.oppositeIndex),
+    );
+  }
+
+  return { downstream, upstream };
+}
+
+function nearestSweptGap(geometry: JunctionGeometry, nodeIndex: number, x: number, y: number, heading: number, skip: (movement: Movement) => boolean): number {
+  let nearest = Number.POSITIVE_INFINITY;
+
+  for (const movementId of geometry.movementsByNode[nodeIndex] ?? []) {
+    const movement = geometry.movements[movementId];
+
+    if (!movement || movement.span <= 0 || movement.reversing || skip(movement)) {
+      continue;
+    }
+
+    nearest = Math.min(nearest, sweepBodyGap(movement, x, y, heading));
+  }
+
+  return nearest;
+}
+
+function holdSetbackFor(geometry: JunctionGeometry, approach: EdgeGeometry): number {
+  const stopLine = approach.length - (geometry.endZone[approach.index] ?? 0);
+
+  if (stopLine < frontReachMetres + 1) {
+    return 0;
+  }
+
+  const clearanceAt = (setback: number): HoldClearance => holdClearance(geometry, approach, holdRearDistance(stopLine - setback));
+  const unset = clearanceAt(0);
+
+  if (unset.downstream >= obstacleMarginMetres) {
+    return 0;
+  }
+
+  const limit = Math.max(0, stopLine - frontReachMetres - 1);
+  const upstreamFloor = Math.min(obstacleMarginMetres, unset.upstream);
+  const acceptable = (clearance: HoldClearance): boolean => clearance.downstream >= obstacleMarginMetres && clearance.upstream >= upstreamFloor - 1e-9;
+  let fallback = 0;
+  let fallbackScore = Math.min(unset.downstream, unset.upstream);
+
+  for (let coarse = setbackCoarseStepMetres; coarse <= limit + setbackCoarseStepMetres - 1e-9; coarse += setbackCoarseStepMetres) {
+    const setback = Math.min(coarse, limit);
+    const clearance = clearanceAt(setback);
+
+    if (acceptable(clearance)) {
+      let found = setback;
+
+      for (let finer = setback - setbackStepMetres; finer > setback - setbackCoarseStepMetres + 1e-9 && finer > 0; finer -= setbackStepMetres) {
+        if (!acceptable(clearanceAt(finer))) {
+          break;
+        }
+
+        found = finer;
+      }
+
+      const padded = Math.min(limit, found + holdSetbackMarginMetres);
+
+      return acceptable(clearanceAt(padded)) ? padded : found;
+    }
+
+    if (clearance.upstream < upstreamFloor - 1e-9) {
+      break;
+    }
+
+    const score = Math.min(clearance.downstream, clearance.upstream);
+
+    if (score > fallbackScore) {
+      fallbackScore = score;
+      fallback = setback;
+    }
+  }
+
+  return fallback;
 }
 
 function holdShortfall(geometry: JunctionGeometry, node: NodeGeometry, approach: EdgeGeometry): number {
@@ -658,6 +843,8 @@ function crossingEntries(network: RoadNetwork, road: EdgeGeometry, group: number
       road: group,
       hold: at - reach - frontReachMetres,
       clear: at + reach + rearOverhangMetres,
+      enter: at - reach,
+      exit: at + reach,
     };
   });
 }

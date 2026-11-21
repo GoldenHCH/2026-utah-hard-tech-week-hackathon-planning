@@ -16,6 +16,7 @@ import {
 import { CSS2DRenderer } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
 import type { WorldBounds } from '../simulation/types';
 import { worldBoundsCenter, worldBoundsRadius } from './coordinates';
+import { cappedPixelRatio } from './device-profile';
 
 const FOG_COLOR = 0xd5c8b8;
 const GROUND_COLOR = 0x7a7468;
@@ -36,7 +37,7 @@ export function createSceneContext(container: HTMLElement, bounds: WorldBounds):
   const worldRadius = worldBoundsRadius(bounds);
 
   const renderer = new WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setPixelRatio(cappedPixelRatio());
   renderer.toneMapping = ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.05;
   renderer.shadowMap.enabled = false;

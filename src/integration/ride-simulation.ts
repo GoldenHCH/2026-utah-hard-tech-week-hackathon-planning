@@ -4,10 +4,17 @@ import { classicalPolicyDescriptor } from '../autonomy/learned/policy';
 import { createSafeguardedPolicy } from '../autonomy/learned/safety';
 import type { DriverKind, IControlPolicyDescriptor, IDriverStatus, ISafeguardedPolicy } from '../autonomy/learned/types';
 import { RideDriver } from '../autonomy/ride';
+import { predictSignalDelaySeconds } from '../autonomy/signal-delay';
+import type { ISignalTimingOracle } from '../autonomy/signal-delay';
+import { createTrafficGovernor } from '../autonomy/traffic-governor';
+import type { ITrafficGovernor, ITrafficGovernorState } from '../autonomy/traffic-governor';
 import type { IRideDecision, ITimelineEntry, RideState } from '../autonomy/ride';
-import type { IRoadGraph, IRoadLocation } from '../autonomy/types';
+import type { IDrivablePath, IRoadGraph, IRoadLocation, ISpeedProfile, ITripFound } from '../autonomy/types';
+import { createTrafficSystem } from '../simulation/traffic';
+import type { TrafficSystem } from '../simulation/traffic';
 import type { CarState, Point } from '../simulation/types';
 import type { World } from '../simulation/world';
+import { RobotaxiTrafficLink } from './traffic-link';
 import { buildRoadGraph, carStateFromVehicle, roadLocationAtNode } from './world-to-road-graph';
 
 export type TimeScale = 1 | 5 | 20;
@@ -48,7 +55,13 @@ export interface IRideSnapshot {
   driver: IDriverStatus;
 }
 
+export interface IRideTrafficOptions {
+  seed: number;
+  vehicleCount: number;
+}
+
 export interface IRideSimulationOptions {
+  traffic?: IRideTrafficOptions;
   windowOpensAtSeconds: number;
   windowClosesAtSeconds: number;
   startClockSeconds: number;
@@ -67,6 +80,7 @@ export const defaultRideSimulationOptions: IRideSimulationOptions = {
 };
 
 const physicsStepSeconds = 0.02;
+const trafficStepSeconds = 0.1;
 const maxRealDeltaSeconds = 2;
 const idleClockStepSeconds = 1;
 const settleTickLimit = 1000;
@@ -83,11 +97,15 @@ export class RideSimulation {
   private readonly graph: IRoadGraph;
   private readonly options: IRideSimulationOptions;
   private readonly home: IRoadLocation;
+  private readonly traffic: TrafficSystem | null;
+  private readonly trafficLink: RobotaxiTrafficLink | null;
+  private trafficAccumulatorSeconds = 0;
   private driver: RideDriver;
   private neuralDescriptor: IControlPolicyDescriptor | null = null;
   private selectedDriverKind: DriverKind = 'classical';
   private activeDescriptor: IControlPolicyDescriptor = classicalPolicyDescriptor;
   private safeguardedPolicy: ISafeguardedPolicy | null = null;
+  private governor: ITrafficGovernor | null = null;
   private driverChangePending = false;
   private timeScale: TimeScale;
   private accumulatorSeconds = 0;
@@ -108,6 +126,8 @@ export class RideSimulation {
     this.options = { ...defaultRideSimulationOptions, ...options };
     this.home = roadLocationAtNode(world, world.landmark('home').nodeId, homeStandoffMeters);
     this.timeScale = this.options.timeScale;
+    this.traffic = this.options.traffic ? createTrafficSystem(world, this.options.traffic) : null;
+    this.trafficLink = this.traffic ? new RobotaxiTrafficLink(world, this.traffic) : null;
     this.driver = this.createDriver();
     this.restoreStartClock();
   }
@@ -118,6 +138,26 @@ export class RideSimulation {
 
   public getGraph(): IRoadGraph {
     return this.graph;
+  }
+
+  public getTraffic(): TrafficSystem | null {
+    return this.traffic;
+  }
+
+  public getTrafficLink(): RobotaxiTrafficLink | null {
+    return this.trafficLink;
+  }
+
+  public getGovernorState(): ITrafficGovernorState | null {
+    if (!drivingStates.includes(this.driver.getState())) {
+      return null;
+    }
+
+    return this.governor?.getState() ?? null;
+  }
+
+  public getTrafficStepFraction(): number {
+    return Math.min(Math.max((this.trafficAccumulatorSeconds + this.accumulatorSeconds) / trafficStepSeconds, 0), 1);
   }
 
   public getTimeScale(): TimeScale {
@@ -201,6 +241,8 @@ export class RideSimulation {
 
   public reset(): void {
     this.driver = this.createDriver();
+    this.traffic?.reset();
+    this.trafficAccumulatorSeconds = 0;
     this.accumulatorSeconds = 0;
     this.rideCounter = 0;
     this.routeLengthMeters = 0;
@@ -272,10 +314,23 @@ export class RideSimulation {
       this.activeDescriptor = neural;
       this.safeguardedPolicy = createSafeguardedPolicy(neural.policy, classicalPolicyDescriptor.policy, {
         locateStreetName: (point) => this.world.nearestEdge([point.x, point.y]).edge.name || unnamedStreetLabel,
+        isIntentionalStop: () => this.governor?.isIntentionalStop() ?? false,
         onFallback: (event) =>
           console.warn(`Safety fallback: classical controller took over on ${event.streetName} (${event.reason})`),
       });
     }
+
+    const basePolicy = this.safeguardedPolicy?.policy ?? classicalPolicyDescriptor.policy;
+    const trafficLink = this.trafficLink;
+    const traffic = this.traffic;
+    this.governor = trafficLink
+      ? createTrafficGovernor(
+          basePolicy,
+          (vehicle, path) => trafficLink.sense(vehicle, this.driver.getActiveRouteEdgeIds(), this.driver.getActiveLanePlans(), path),
+          {},
+          () => this.driver.getTimeSeconds(),
+        )
+      : null;
 
     return new RideDriver({
       graph: this.graph,
@@ -284,8 +339,24 @@ export class RideSimulation {
       windowClosesAtSeconds: this.options.windowClosesAtSeconds,
       boardingWaitSeconds: this.options.boardingWaitSeconds,
       returnBufferSeconds: this.options.returnBufferSeconds,
-      controlPolicy: this.safeguardedPolicy?.policy ?? classicalPolicyDescriptor.policy,
+      controlPolicy: this.governor?.policy ?? basePolicy,
+      ...(traffic
+        ? {
+            predictExtraDelaySeconds: (trip: ITripFound, departAtSeconds: number, path: IDrivablePath, profile: ISpeedProfile) =>
+              predictSignalDelaySeconds(this.graph, trip, path, profile, this.signalTimingOracle(traffic), departAtSeconds),
+          }
+        : {}),
     });
+  }
+
+  private signalTimingOracle(traffic: TrafficSystem): ISignalTimingOracle {
+    const trafficOffsetSeconds = traffic.timeSeconds() + this.trafficAccumulatorSeconds - this.driver.getTimeSeconds();
+
+    return {
+      controlAt: (edgeId) => traffic.approachControl(Number(edgeId)),
+      secondsUntilGreen: (edgeId, atSeconds) => traffic.secondsUntilGreen(Number(edgeId), atSeconds + trafficOffsetSeconds),
+      isPermissiveTurn: (edgeId, nextEdgeId) => traffic.isPermissiveTurn(Number(edgeId), Number(nextEdgeId)),
+    };
   }
 
   private restoreStartClock(): void {
@@ -307,7 +378,24 @@ export class RideSimulation {
     return clockAdvanceStates.includes(this.driver.getState());
   }
 
+  private stepTraffic(dtSeconds: number): void {
+    if (!this.traffic || !this.trafficLink) {
+      return;
+    }
+
+    this.trafficAccumulatorSeconds += dtSeconds;
+
+    if (this.trafficAccumulatorSeconds < trafficStepSeconds - 1e-9) {
+      return;
+    }
+
+    const stepSeconds = this.trafficAccumulatorSeconds;
+    this.trafficAccumulatorSeconds = 0;
+    this.traffic.step(stepSeconds, [this.trafficLink.externalVehicle(this.driver.getVehicle())]);
+  }
+
   private stepPhysics(dtSeconds: number): void {
+    this.stepTraffic(dtSeconds);
     const wasDriving = drivingStates.includes(this.driver.getState());
     const tick = this.driver.tick(dtSeconds);
 

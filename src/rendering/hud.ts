@@ -32,6 +32,7 @@ export class Hud {
   private readonly statusOverlay = requireElement<HTMLDivElement>('#status-overlay');
   private readonly viewValue = requireElement<HTMLElement>('#hud-view');
   private readonly fpsValue = requireElement<HTMLElement>('#hud-fps');
+  private readonly npcCountValue = requireElement<HTMLElement>('#hud-npc-count');
   private readonly clockValue = requireElement<HTMLElement>('#hud-clock');
   private readonly timeScaleValue = requireElement<HTMLElement>('#hud-time-scale');
   private readonly speedValue = requireElement<HTMLElement>('#hud-speed');
@@ -92,6 +93,10 @@ export class Hud {
       `${world.edges.length.toLocaleString()} edges`,
       `${world.buildings.length.toLocaleString()} buildings`,
     ].join(' · ');
+  }
+
+  setNpcCount(count: number): void {
+    this.setText(this.npcCountValue, String(count));
   }
 
   setFramesPerSecond(framesPerSecond: number): void {

@@ -12,6 +12,8 @@ import type { CarState, LandmarkKind, Point } from './simulation/types';
 import { loadWorld } from './simulation/world';
 import type { World } from './simulation/world';
 import { Hud } from './rendering/hud';
+import { createTrafficLightStates, syncTrafficLightStates } from './rendering/traffic-light-states';
+import { createNpcPoseBlender } from './rendering/vehicles/pose-blend';
 import { startWorldRenderer } from './rendering/world-renderer';
 import type { WorldRendererHandle } from './rendering/world-renderer';
 import { DriverToggle } from './ui/driver-toggle';
@@ -37,6 +39,38 @@ const demoBusyMessage = 'Demo is running. Press Reset to pick your own ride.';
 const drivingPolicyModelUrl = '/models/driving-policy.json';
 const demoTimeScale: TimeScale = 20;
 const firstRideDemoSteps: readonly DemoStep[] = ['first-request', 'first-ride', 'advancing-clock'];
+const trafficSeed = 7;
+const phoneVehicleCount = 80;
+const desktopVehicleCount = 140;
+const desktopCoreCount = 8;
+const maximumVehicleCount = 300;
+const simulationTimingSmoothing = 0.05;
+
+interface IVeyloStats {
+  npcCount: number;
+  rideState: string;
+  demoStep: string;
+  holdCause: string | null;
+  simulationMilliseconds: number;
+  drawCalls: number;
+  triangles: number;
+  trafficUpdateMilliseconds: number;
+  renderMilliseconds: number;
+}
+
+function chooseVehicleCount(): number {
+  const parameters = new URLSearchParams(window.location.search);
+  const requested = Number(parameters.get('npcs'));
+
+  if (parameters.has('npcs') && Number.isFinite(requested) && requested >= 0) {
+    return Math.min(Math.floor(requested), maximumVehicleCount);
+  }
+
+  const touchFirst = window.matchMedia('(pointer: coarse)').matches;
+  const coreCount = navigator.hardwareConcurrency ?? 4;
+
+  return touchFirst || coreCount < desktopCoreCount ? phoneVehicleCount : desktopVehicleCount;
+}
 
 function landmarkStop(world: World, simulation: RideSimulation, kind: LandmarkKind): IRideStop {
   const landmark = world.landmark(kind);
@@ -93,7 +127,13 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
-  const simulation = new RideSimulation(world);
+  const vehicleCount = chooseVehicleCount();
+  const simulation = new RideSimulation(world, vehicleCount > 0 ? { traffic: { seed: trafficSeed, vehicleCount } } : {});
+  const traffic = simulation.getTraffic();
+  const trafficLightStates = traffic ? createTrafficLightStates(traffic.signals()) : [];
+  let simulationMilliseconds = 0;
+  const npcPoseBlender = createNpcPoseBlender();
+  let clockSeconds = simulation.getSnapshot().window.nowSeconds;
   const neuralAvailable = await loadNeuralDescriptor(simulation);
   const driverToggle = new DriverToggle(hud.driverControlRoot);
   driverToggle.setSelectHandler((kind) => {
@@ -276,7 +316,9 @@ async function bootstrap(): Promise<void> {
   });
 
   const handleFrame = (deltaSeconds: number): void => {
+    const simulationStartedAt = performance.now();
     simulation.advance(deltaSeconds);
+    simulationMilliseconds += (performance.now() - simulationStartedAt - simulationMilliseconds) * simulationTimingSmoothing;
 
     if (demo.isRunning()) {
       demo.update();
@@ -288,6 +330,7 @@ async function bootstrap(): Promise<void> {
 
     syncDemoPins();
     const snapshot = simulation.getSnapshot();
+    clockSeconds = snapshot.window.nowSeconds;
     copyCarState(carState, snapshot.car);
     syncOverlayAndCamera(snapshot);
 
@@ -317,8 +360,25 @@ async function bootstrap(): Promise<void> {
     world: world.data,
     carState,
     hud,
+    ...(traffic
+      ? {
+          getNpcVehicles: () => npcPoseBlender.blend(traffic.vehicles(), simulation.getTrafficStepFraction(), clockSeconds),
+          getTrafficLights: () => syncTrafficLightStates(traffic.signals(), trafficLightStates),
+        }
+      : {}),
     onGroundTap: handleGroundTap,
     onFrame: handleFrame,
+  });
+  const rendererHandle = renderer;
+  Object.assign(window, {
+    veyloStats: (): IVeyloStats => ({
+      npcCount: traffic?.vehicles().length ?? 0,
+      rideState: simulation.getSnapshot().state,
+      demoStep: demo.getStep(),
+      holdCause: simulation.getGovernorState()?.cause ?? null,
+      simulationMilliseconds,
+      ...rendererHandle.getFrameStats(),
+    }),
   });
   hud.hideStatus();
 }

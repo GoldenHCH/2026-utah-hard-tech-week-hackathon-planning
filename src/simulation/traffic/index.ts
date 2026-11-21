@@ -1,9 +1,18 @@
 export { createTrafficSystem, TrafficSystem } from './traffic-system';
 export type {
+  BoxHoldReason,
+  CrossingZone,
+  CrossingZoneEntry,
+  DrivenPath,
+  ExternalRoutePlacement,
   ExternalVehicle,
+  JunctionAhead,
   LookAheadLead,
   LookAheadQuery,
   LookAheadResult,
+  NetworkPlacement,
+  ObstacleQuery,
+  PlannedLaneSample,
   NpcVehicleState,
   SignalHeadState,
   SignalKind,
@@ -11,4 +20,5 @@ export type {
   StopReason,
   TrafficMetrics,
   TrafficSystemOptions,
+  VehicleBody,
 } from './types';

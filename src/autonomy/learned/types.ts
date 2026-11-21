@@ -78,6 +78,7 @@ export interface ISafetyMonitorOptions {
   stallTickLimit: number;
   stallMinRemainingMeters: number;
   locateStreetName?: (point: IPoint) => string;
+  isIntentionalStop?: () => boolean;
   onFallback?: (event: ISafetyFallbackEvent) => void;
 }
 

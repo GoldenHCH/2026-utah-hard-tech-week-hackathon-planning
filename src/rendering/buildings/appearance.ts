@@ -156,17 +156,15 @@ export function hashUnit(seed: number): number {
 }
 
 export function readAppearanceHints(building: Building): AppearanceHints {
-  const record = building as Building & Record<string, unknown>;
-
   return {
-    colour: readColour(record['colour']),
-    material: readText(record['material']),
-    roofShape: readRoofShape(record['roofShape']),
-    roofColour: readColour(record['roofColour']),
-    minHeight: Math.max(readNumber(record['minHeight']) ?? 0, 0),
-    levels: readPositive(record['levels']),
-    roofLevels: readPositive(record['roofLevels']),
-    partOf: readIdentifier(record['partOf']),
+    colour: readColour(building.colour),
+    material: readText(building.material),
+    roofShape: readRoofShape(building.roofShape),
+    roofColour: readColour(building.roofColour),
+    minHeight: Math.max(readNumber(building.minHeight) ?? 0, 0),
+    levels: readPositive(building.levels),
+    roofLevels: readPositive(building.roofLevels),
+    partOf: readIdentifier(building.partOf),
   };
 }
 

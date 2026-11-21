@@ -4,6 +4,7 @@ export interface IPoint {
 }
 
 export interface IRoadNode {
+  control?: { kind: 'signals' | 'stop' | 'yield' | 'none' };
   id: string;
   x: number;
   y: number;
@@ -92,6 +93,18 @@ export const defaultVehicleParameters: IVehicleParameters = {
   maxAcceleration: 3,
   maxBrakeDeceleration: 6,
   maxSpeed: 15,
+};
+
+export interface IVehicleBody {
+  centreAheadMeters: number;
+  lengthMeters: number;
+  widthMeters: number;
+}
+
+export const defaultVehicleBody: IVehicleBody = {
+  centreAheadMeters: defaultVehicleParameters.wheelbaseMeters / 2,
+  lengthMeters: 4.5,
+  widthMeters: 1.8,
 };
 
 export interface IPathPoint {

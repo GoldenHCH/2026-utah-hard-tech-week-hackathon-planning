@@ -3,16 +3,20 @@ import {
   centreOffsetMetres,
   conflictMetres,
   exitClearMetres,
+  bodyHalfLengthMetres,
+  bodyHalfWidthMetres,
+  boxGap,
   buildJunctionGeometry,
   findMovement,
   frontReachMetres,
   laneStride,
   movementPose,
   movementsConflict,
+  obstacleMarginMetres,
   sweepNear,
 } from './junctions';
 import type { CrossingEntry, JunctionGeometry, Movement } from './junctions';
-import { buildRoadNetwork, nearestTravelLane, poseOnLane, poseWithOffset, projectOntoEdge, projectOntoNetwork, wrapAngle } from './lanes';
+import { buildRoadNetwork, nearestTravelLane, poseOnLane, poseWithOffset, projectOntoNetwork, wrapAngle } from './lanes';
 import type { EdgeGeometry, LanePoint, RoadNetwork } from './lanes';
 import {
   collectSpawnSlots,
@@ -35,16 +39,33 @@ import type { Rng } from './rng';
 import { buildSignalSystem, phaseAt, readIntersectionHints } from './signals';
 import type { ApproachKind, SignalSystem } from './signals';
 import type {
+  BoxHoldReason,
+  CrossingZone,
+  DrivenPath,
+  ExternalRoutePlacement,
   ExternalVehicle,
+  JunctionAhead,
+  LookAheadLead,
   LookAheadQuery,
   LookAheadResult,
+  NetworkPlacement,
   NpcVehicleState,
+  ObstacleQuery,
+  PlannedLaneSample,
   SignalHeadState,
   SignalPhase,
   StopReason,
   TrafficMetrics,
   TrafficSystemOptions,
+  VehicleBody,
 } from './types';
+
+type YieldBlock = 'none' | 'stopped' | 'moving';
+
+interface PendingStop {
+  node: number;
+  lineAlong: number;
+}
 
 interface TrackedExternal {
   id: string;
@@ -54,6 +75,8 @@ interface TrackedExternal {
   speed: number;
   length: number;
   width: number;
+  centreAhead: number;
+  frontReach: number;
   cx: number;
   cy: number;
   edgeIndex: number;
@@ -63,6 +86,15 @@ interface TrackedExternal {
   dwellNode: number;
   dwellTime: number;
   satisfiedNodes: Set<number>;
+  key: number;
+  lookRoute: number[];
+  deniedCrossings: Set<number>;
+  routePlacement: ExternalRoutePlacement | null;
+  pendingStop: PendingStop | null;
+  leadNpc: number;
+  leadNpcTime: number;
+  narrowWaitEdge: number;
+  narrowWaitTime: number;
 }
 
 interface Gate {
@@ -71,6 +103,8 @@ interface Gate {
   lane: number;
   move: number;
   holdDist: number;
+  lineDist: number;
+  entry: boolean;
   kind: ApproachKind;
   level: number;
   high: boolean;
@@ -79,6 +113,7 @@ interface Gate {
 interface Obstacle {
   distance: number;
   speed: number;
+  external: boolean;
 }
 
 interface Candidate {
@@ -139,6 +174,31 @@ const stationaryFootprint = 2.8;
 const corridorStepMetres = 1;
 const externalMatchMetres = 12;
 const spawnExternalClearance = 15;
+const exitRoomSpeedMps = 2.5;
+const stopSignReachMetres = 2;
+const oncomingPassMetres = 2.1;
+const oncomingHeadingRadians = (3 * Math.PI) / 4;
+const waitingOnExternalMetres = 15;
+const narrowRoadMetres = 4;
+const narrowClaimReachMetres = 5;
+const narrowClaimSeconds = 3;
+const externalDeadlockSeconds = 20;
+const leadMemorySeconds = 0.5;
+const signalScanSeconds = 0.25;
+const entryHoldGapMetres = 0.3;
+const crossingHeadingRadians = Math.PI / 4;
+const junctionSearchSlackMetres = 30;
+const junctionWatchMetres = 25;
+const entryCreepSpeedMps = 2;
+const entrySlackSeconds = 2;
+const entryScanLimitSeconds = 20;
+const redLineBlockSeconds = 20;
+const atLineMetres = 1.5;
+const routePathCapacity = 1024;
+const routePathStepMetres = 0.5;
+const obstacleReachSlackMetres = 12;
+const sweptCentreStretch = 2;
+const npcBody: VehicleBody = { centreAheadMeters: centreOffsetMetres, lengthMeters: 2 * bodyHalfLengthMetres, widthMeters: 2 * bodyHalfWidthMetres };
 
 export class TrafficSystem {
   private readonly _network: RoadNetwork;
@@ -158,6 +218,9 @@ export class TrafficSystem {
   private readonly _approachers: number[][];
   private _approacherNodes: number[] = [];
   private _gates: (Gate | null)[] = [];
+  private _waitingOnExternal: boolean[] = [];
+  private _externalDeadlockSeconds: number[] = [];
+  private _gateBlockedByExternal: boolean[] = [];
   private _rng: Rng;
   private _seed: number;
   private _npcs: NpcVehicle[];
@@ -166,6 +229,11 @@ export class TrafficSystem {
   private _deadEndRespawnCount = 0;
   private _redLightEntryCount = 0;
   private _emergencyBrakeCount = 0;
+  private _externalDeadlockRespawnCount = 0;
+  private _narrowRoadHoldCount = 0;
+  private _redLineBlockRespawnCount = 0;
+  private _redLineBlockSeconds: number[] = [];
+  private _narrowHeld: boolean[] = [];
   private _externals: TrackedExternal[] = [];
   private readonly _externalById = new Map<string, TrackedExternal>();
   private _snapshot: readonly NpcVehicleState[] | null = null;
@@ -173,6 +241,13 @@ export class TrafficSystem {
   private readonly _crossingsByEdge = new Map<number, CrossingRef[]>();
   private _crossingHolders: Set<number>[] = [];
   private _crossingQueues: number[][] = [];
+  private _nextExternalKey = -1;
+  private readonly _routePathX = new Float64Array(routePathCapacity);
+  private readonly _routePathY = new Float64Array(routePathCapacity);
+  private readonly _routePathHeading = new Float64Array(routePathCapacity);
+  private readonly _routePathDistance = new Float64Array(routePathCapacity);
+  private _routePathCount = 0;
+  private _contactHeading = 0;
 
   public constructor(world: World, options: TrafficSystemOptions) {
     const geometry = geometryFor(world);
@@ -259,7 +334,7 @@ export class TrafficSystem {
   }
 
   public lookAhead(query: LookAheadQuery): LookAheadResult {
-    const result: LookAheadResult = { stopLineDistance: null, stopReason: null, leadVehicle: null };
+    const result: LookAheadResult = { stopLineDistance: null, stopReason: null, leadVehicle: null, boxHoldDistance: null, boxHoldReason: null, stopBlockersWaiting: false };
     const originEdge = this._edgeById(query.edgeId);
 
     if (!originEdge) {
@@ -267,13 +342,20 @@ export class TrafficSystem {
     }
 
     const origin = poseWithOffset(originEdge, query.distanceAlongEdge, query.laneOffsetMeters);
-    const matched = this._matchExternal(origin.x, origin.y);
+    const matched = query.drivenPath ? this._matchExternal(query.drivenPath.x, query.drivenPath.y) : this._matchExternal(origin.x, origin.y);
+    const body = query.body ?? npcBody;
     const originLane = nearestTravelLane(originEdge, query.laneOffsetMeters);
     const fromKerb = Math.max(0, originEdge.laneOffsets.length - 1 - originLane);
     const horizon = Math.max(0, query.horizonMeters);
     const route = this._routeFrom(query);
+    const planned = this._plannedOffsetsFrom(query);
+
+    if (matched) {
+      matched.lookRoute = route;
+      matched.pendingStop = null;
+    }
+
     const lanes: number[] = [];
-    const offsets: number[] = [];
     let travelled = 0;
 
     for (let routeIndex = 0; routeIndex < route.length; routeIndex += 1) {
@@ -283,9 +365,10 @@ export class TrafficSystem {
         break;
       }
 
-      const lane = routeIndex === 0 ? originLane : Math.max(0, edge.laneOffsets.length - 1 - fromKerb);
+      const plannedOffset = offsetAlong(planned[routeIndex], edge.length);
+      const keptLane = routeIndex === 0 ? originLane : Math.max(0, edge.laneOffsets.length - 1 - fromKerb);
+      const lane = plannedOffset === undefined ? keptLane : nearestTravelLane(edge, plannedOffset);
       lanes.push(lane);
-      offsets.push(routeIndex === 0 ? query.laneOffsetMeters : (edge.laneOffsets[lane] ?? 0));
     }
 
     for (let routeIndex = 0; routeIndex < lanes.length; routeIndex += 1) {
@@ -296,6 +379,10 @@ export class TrafficSystem {
       }
 
       const fromDistance = routeIndex === 0 ? query.distanceAlongEdge : 0;
+
+      if (!result.stopReason && matched) {
+        this._considerCrossing(result, edge, matched, fromDistance, travelled, horizon, body);
+      }
 
       if (!result.stopReason) {
         this._considerStop(result, edge, lanes[routeIndex] ?? 0, route[routeIndex + 1], fromDistance, travelled, horizon, matched);
@@ -308,9 +395,168 @@ export class TrafficSystem {
       }
     }
 
-    result.leadVehicle = this._leadOnRoute(route, offsets, query.distanceAlongEdge, horizon, origin, matched);
+    const path = query.drivenPath ?? this._routePath(route, lanes, planned, query.distanceAlongEdge, query.laneOffsetMeters, horizon, origin);
+    result.leadVehicle = this._obstacleOnPath(path, body, horizon, matched);
+    const routeStart = query.edgeIds.indexOf(query.edgeId);
+    const routeEnd = routeStart >= 0 && routeStart + route.length === query.edgeIds.length ? query.routeEndDistance : undefined;
+    this._boxHold(result, route, query.distanceAlongEdge, horizon, matched, routeEnd, body);
 
     return result;
+  }
+
+  public obstacleAhead(query: ObstacleQuery): LookAheadLead | null {
+    const matched = this._matchExternal(query.drivenPath.x, query.drivenPath.y);
+
+    return this._obstacleOnPath(query.drivenPath, query.body, Math.max(0, query.horizonMeters), matched);
+  }
+
+  public junctionAhead(query: ObstacleQuery): JunctionAhead | null {
+    const path = query.drivenPath;
+    const horizon = Math.max(0, query.horizonMeters);
+    const front = frontReachOf(query.body);
+    const reach = horizon + front + junctionSearchSlackMetres;
+    const nearby: number[] = [];
+
+    for (const node of this._network.nodes) {
+      if (this._junctions.reserve[node.index] && Math.abs(node.x - path.x) <= reach && Math.abs(node.y - path.y) <= reach && this._nodeControlled(node.index)) {
+        nearby.push(node.index);
+      }
+    }
+
+    const inside = (x: number, y: number, heading: number, nodeIndex: number): boolean => {
+      const node = this._network.nodes[nodeIndex];
+      const radius = this._junctions.boxRadius[nodeIndex] ?? 0;
+
+      return node !== undefined && Math.hypot(x + Math.cos(heading) * front - node.x, y + Math.sin(heading) * front - node.y) <= radius;
+    };
+    const candidates = nearby.filter((nodeIndex) => !inside(path.x, path.y, path.heading, nodeIndex));
+
+    for (let index = path.startIndex; index < path.endIndex && candidates.length > 0; index += 1) {
+      const travel = (path.pointDistance[index] ?? 0) - path.startDistance;
+
+      if (travel > horizon) {
+        break;
+      }
+
+      for (const nodeIndex of candidates) {
+        if (inside(path.pointX[index] ?? 0, path.pointY[index] ?? 0, path.pointHeading[index] ?? 0, nodeIndex)) {
+          return { nodeId: this._network.nodes[nodeIndex]?.id ?? -1, distanceMeters: Math.max(0, travel) + front, clear: this._junctionClear(nodeIndex, path) };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  public approachControl(edgeId: number): ApproachKind {
+    const edge = this._edgeById(edgeId);
+    const control = edge ? this._signals.controls[edge.index] : undefined;
+
+    if (!edge || !control || !Number.isFinite(control.stopDistance) || !this._junctions.reserve[edge.toIndex]) {
+      return 'none';
+    }
+
+    return control.kind;
+  }
+
+  public isPermissiveTurn(edgeId: number, nextEdgeId: number): boolean {
+    const edge = this._edgeById(edgeId);
+    const next = this._edgeById(nextEdgeId);
+    const control = edge ? this._signals.controls[edge.index] : undefined;
+
+    if (!edge || !next || control?.kind !== 'signals' || next.index === edge.oppositeIndex) {
+      return false;
+    }
+
+    const movement = this._junctions.movements[findMovement(this._junctions, edge.index, 0, next.index)];
+
+    return movement?.turn === 'left' || movement?.turn === 'u-turn';
+  }
+
+  public placeVehicle(vehicleIndex: number, edgeId: number, distanceAlongEdge: number, nextEdgeId: number, onlyLane?: number): boolean {
+    const npc = this._npcs[vehicleIndex];
+    const edge = this._edgeById(edgeId);
+    const next = this._edgeById(nextEdgeId);
+
+    if (!npc || !edge || !next) {
+      return false;
+    }
+
+    for (let laneIndex = edge.laneOffsets.length - 1; laneIndex >= 0; laneIndex -= 1) {
+      if (onlyLane !== undefined && laneIndex !== onlyLane) {
+        continue;
+      }
+
+      const move = this._junctions.movements[findMovement(this._junctions, edge.index, laneIndex, next.index)];
+      const slot: SpawnSlot = { edgeIndex: edge.index, distance: distanceAlongEdge, laneIndex };
+
+      if (!move || !move.allowed) {
+        continue;
+      }
+
+      if (!this._slotIsClear(slot, npc.id, onlyLane !== undefined)) {
+        return false;
+      }
+
+      const fresh = createNpc(this._network, this._junctions, slot, npc.id, this._rng);
+      fresh.route = [{ edge: move.toEdge, lane: move.toLane, move: move.id }];
+      extendRoute(this._network, this._junctions, fresh, this._rng);
+      this._dropClaim(vehicleIndex, npc);
+      Object.assign(npc, { ...fresh, bodyType: npc.bodyType, colorIndex: npc.colorIndex });
+      this._writePose(npc);
+      this._snapshot = null;
+
+      return true;
+    }
+
+    return false;
+  }
+
+  public timeSeconds(): number {
+    return this._time;
+  }
+
+  public secondsUntilGreen(edgeId: number, atSeconds: number): number {
+    const edge = this._edgeById(edgeId);
+    const control = edge ? this._signals.controls[edge.index] : undefined;
+    const intersection = edge ? this._signals.intersections[edge.toIndex] : undefined;
+    const clock = intersection ? this._signals.clocks[intersection.clockIndex] : undefined;
+
+    if (!control || control.kind !== 'signals' || !clock) {
+      return 0;
+    }
+
+    for (let waited = 0; waited <= clock.cycle; waited += signalScanSeconds) {
+      if (phaseAt(clock, control.phaseGroup, atSeconds + waited) === 'green') {
+        return waited;
+      }
+    }
+
+    return clock.cycle;
+  }
+
+  public locate(x: number, y: number, heading: number): NetworkPlacement | null {
+    const projection = projectOntoNetwork(this._network, x, y, heading, true);
+    const edge = projection ? this._network.edges[projection.edgeIndex] : undefined;
+
+    if (!projection || !edge) {
+      return null;
+    }
+
+    return { edgeId: edge.id, distanceAlongEdge: projection.distance, laneOffsetMeters: projection.offset };
+  }
+
+  public crossings(): readonly CrossingZone[] {
+    return this._junctions.crossings.map((crossing) => ({
+      x: crossing.x,
+      y: crossing.y,
+      entries: crossing.entries.map((entry) => ({
+        edgeId: this._network.edges[entry.edge]?.id ?? -1,
+        road: entry.road,
+        enterDistance: entry.enter,
+        exitDistance: entry.exit,
+      })),
+    }));
   }
 
   public reset(seed?: number): void {
@@ -324,11 +570,21 @@ export class TrafficSystem {
     this._deadEndRespawnCount = 0;
     this._redLightEntryCount = 0;
     this._emergencyBrakeCount = 0;
+    this._externalDeadlockRespawnCount = 0;
+    this._narrowRoadHoldCount = 0;
+    this._redLineBlockRespawnCount = 0;
+    this._narrowHeld = [];
 
     for (const track of this._externals) {
       track.dwellNode = -1;
       track.dwellTime = 0;
       track.satisfiedNodes.clear();
+      track.deniedCrossings.clear();
+      track.pendingStop = null;
+      track.leadNpc = -1;
+      track.leadNpcTime = Number.NEGATIVE_INFINITY;
+      track.narrowWaitEdge = -1;
+      track.narrowWaitTime = Number.NEGATIVE_INFINITY;
     }
 
     this._npcs = this._spawn();
@@ -341,6 +597,9 @@ export class TrafficSystem {
       deadEndRespawnCount: this._deadEndRespawnCount,
       redLightEntryCount: this._redLightEntryCount,
       emergencyBrakeCount: this._emergencyBrakeCount,
+      externalDeadlockRespawnCount: this._externalDeadlockRespawnCount,
+      narrowRoadHoldCount: this._narrowRoadHoldCount,
+      redLineBlockRespawnCount: this._redLineBlockRespawnCount,
     };
   }
 
@@ -355,6 +614,10 @@ export class TrafficSystem {
     this._crossingHolders = this._junctions.crossings.map(() => new Set<number>());
     this._crossingQueues = this._junctions.crossings.map(() => []);
     this._gates = this._npcs.map(() => null);
+    this._waitingOnExternal = this._npcs.map(() => false);
+    this._externalDeadlockSeconds = this._npcs.map(() => 0);
+    this._redLineBlockSeconds = this._npcs.map(() => 0);
+    this._gateBlockedByExternal = this._npcs.map(() => false);
     this._writePoses();
     this._rebuildBuckets();
     this._projectExternals();
@@ -514,12 +777,17 @@ export class TrafficSystem {
         return null;
       }
 
+      const lineDist = segment.base + control.rearStopLimit;
+      const entry = segment.base > 0.02 && this._entryHoldApplies(segment.edge);
+
       return {
         node: nodeIndex,
         edge: segment.edge,
         lane: segment.lane,
         move: move.id,
-        holdDist: segment.base + control.rearStopLimit,
+        holdDist: entry ? segment.base - frontReachMetres - entryHoldGapMetres : lineDist,
+        lineDist,
+        entry,
         kind: control.kind,
         level: levelOf(control.kind),
         high: move.turn === 'straight' || move.turn === 'right',
@@ -531,6 +799,7 @@ export class TrafficSystem {
 
   private _decide(): number[] {
     const holds = this._npcs.map(() => Number.POSITIVE_INFINITY);
+    this._gateBlockedByExternal = this._npcs.map(() => false);
     const order: number[] = [];
 
     for (let index = 0; index < this._npcs.length; index += 1) {
@@ -668,6 +937,8 @@ export class TrafficSystem {
       }
     }
 
+    this._addExternalApproaches(approaches);
+
     approaches.forEach((list, crossing) => {
       const holders = this._crossingHolders[crossing] ?? new Set<number>();
       const queue = this._crossingQueues[crossing] ?? [];
@@ -676,9 +947,9 @@ export class TrafficSystem {
 
       for (const holder of [...holders]) {
         const approach = list.find((candidate) => candidate.npc === holder);
-        const npc = this._npcs[holder];
+        const speed = this._approachSpeed(holder);
 
-        if (!approach || !npc || (approach.hold > 0.5 && npc.speed < stoppedSpeedMps)) {
+        if (!approach || speed === null || (approach.hold > 0.5 && speed < stoppedSpeedMps)) {
           holders.delete(holder);
         } else {
           occupied.add(approach.road);
@@ -699,13 +970,13 @@ export class TrafficSystem {
       const pending = list.filter((approach) => !holders.has(approach.npc)).sort((first, second) => first.hold - second.hold || first.npc - second.npc);
 
       for (const approach of pending) {
-        const npc = this._npcs[approach.npc];
+        const speed = this._approachSpeed(approach.npc);
 
-        if (!npc) {
+        if (speed === null) {
           continue;
         }
 
-        const committed = approach.hold <= 0.05 || (npc.speed * npc.speed) / (2 * approach.hold) > releaseDecel;
+        const committed = approach.hold <= 0.05 || (speed * speed) / (2 * approach.hold) > releaseDecel;
         const otherHeld = [...occupied].some((road) => road !== approach.road);
         const place = queue.indexOf(approach.npc);
         const ahead = place < 0 ? queue : queue.slice(0, place);
@@ -722,13 +993,99 @@ export class TrafficSystem {
           continue;
         }
 
-        holds[approach.npc] = Math.min(holds[approach.npc] ?? Number.POSITIVE_INFINITY, approach.hold);
+        if (approach.npc < 0) {
+          this._externalByKey(approach.npc)?.deniedCrossings.add(crossing);
+        } else {
+          holds[approach.npc] = Math.min(holds[approach.npc] ?? Number.POSITIVE_INFINITY, approach.hold);
+        }
 
         if (place < 0) {
           queue.push(approach.npc);
         }
       }
     });
+  }
+
+  private _addExternalApproaches(approaches: CrossingApproach[][]): void {
+    for (const external of this._externals) {
+      external.deniedCrossings.clear();
+
+      if (!external.projected) {
+        continue;
+      }
+
+      const window = Math.max(25, (external.speed * external.speed) / 4 + 15);
+      const routeStart = external.lookRoute.indexOf(external.edgeIndex);
+      const edges = routeStart < 0 ? [external.edgeIndex] : external.lookRoute.slice(routeStart);
+      const seen = new Set<number>();
+      let base = -external.distance;
+
+      for (const edgeIndex of edges) {
+        const edge = this._network.edges[edgeIndex];
+
+        if (!edge || base > gateLookMetres) {
+          break;
+        }
+
+        for (const ref of this._crossingsByEdge.get(edgeIndex) ?? []) {
+          const hold = base + ref.entry.hold;
+          const clear = base + ref.entry.clear;
+
+          if (seen.has(ref.crossing) || clear <= 0) {
+            continue;
+          }
+
+          seen.add(ref.crossing);
+
+          if (hold <= window) {
+            approaches[ref.crossing]?.push({ npc: external.key, road: ref.entry.road, hold, clear });
+          }
+        }
+
+        base += edge.length;
+      }
+    }
+  }
+
+  private _approachSpeed(key: number): number | null {
+    if (key < 0) {
+      return this._externalByKey(key)?.speed ?? null;
+    }
+
+    return this._npcs[key]?.speed ?? null;
+  }
+
+  private _externalByKey(key: number): TrackedExternal | undefined {
+    return this._externals.find((external) => external.key === key);
+  }
+
+  private _considerCrossing(
+    result: LookAheadResult,
+    edge: EdgeGeometry,
+    matched: TrackedExternal,
+    fromDistance: number,
+    travelled: number,
+    horizon: number,
+    body: VehicleBody,
+  ): void {
+    if (matched.deniedCrossings.size === 0) {
+      return;
+    }
+
+    for (const ref of this._crossingsByEdge.get(edge.index) ?? []) {
+      if (!matched.deniedCrossings.has(ref.crossing)) {
+        continue;
+      }
+
+      const along = travelled + ref.entry.hold + frontReachOf(body) - fromDistance;
+
+      if (along >= -0.25 && along <= horizon) {
+        result.stopReason = 'yield';
+        result.stopLineDistance = Math.max(0, along);
+
+        return;
+      }
+    }
   }
 
   private _holdBeyond(index: number, npc: NpcVehicle, gate: Gate): number {
@@ -772,6 +1129,95 @@ export class TrafficSystem {
     return Number.POSITIVE_INFINITY;
   }
 
+  private _junctionClear(nodeIndex: number, path: DrivenPath): boolean {
+    const node = this._network.nodes[nodeIndex];
+
+    if (!node) {
+      return false;
+    }
+
+    const radius = (this._junctions.boxRadius[nodeIndex] ?? 0) + junctionWatchMetres;
+    const approaching = (x: number, y: number, heading: number, speed: number): boolean => {
+      const distance = Math.hypot(x - node.x, y - node.y);
+
+      if (distance > radius) {
+        return false;
+      }
+
+      const inBox = distance <= (this._junctions.boxRadius[nodeIndex] ?? 0);
+
+      return inBox || (speed > stoppedSpeedMps && (node.x - x) * Math.cos(heading) + (node.y - y) * Math.sin(heading) > 0);
+    };
+
+    if (this._npcs.some((npc) => approaching(npc.x, npc.y, npc.heading, npc.speed))) {
+      return false;
+    }
+
+    return this._externals.every((external) => Math.hypot(external.x - path.x, external.y - path.y) < 1 || !approaching(external.x, external.y, external.heading, external.speed));
+  }
+
+  private _nodeControlled(nodeIndex: number): boolean {
+    const node = this._network.nodes[nodeIndex];
+
+    return node !== undefined && node.incoming.some((edgeIndex) => {
+      const kind = this._signals.controls[edgeIndex]?.kind;
+
+      return kind === 'signals' || kind === 'stop' || kind === 'yield';
+    });
+  }
+
+  private _entryHoldApplies(edgeIndex: number): boolean {
+    const edge = this._network.edges[edgeIndex];
+
+    return (
+      edge !== undefined &&
+      this._junctions.waitOverlap[edgeIndex] === true &&
+      this._signals.controls[edgeIndex]?.kind === 'signals' &&
+      !this._junctions.reserve[edge.fromIndex]
+    );
+  }
+
+  private _entryOpen(edgeIndex: number, lineDistance: number, speed: number): boolean {
+    const need = Math.max(0, lineDistance) / Math.max(speed, entryCreepSpeedMps) + entrySlackSeconds;
+
+    return this._greenRemaining(edgeIndex, Math.min(need, entryScanLimitSeconds)) >= Math.min(need, entryScanLimitSeconds);
+  }
+
+  private _greenRemaining(edgeIndex: number, limit: number): number {
+    const control = this._signals.controls[edgeIndex];
+    const edge = this._network.edges[edgeIndex];
+    const intersection = edge ? this._signals.intersections[edge.toIndex] : undefined;
+    const clock = intersection ? this._signals.clocks[intersection.clockIndex] : undefined;
+
+    if (!control || !clock) {
+      return 0;
+    }
+
+    for (let ahead = 0; ahead <= limit; ahead += signalScanSeconds) {
+      if (phaseAt(clock, control.phaseGroup, this._time + ahead) !== 'green') {
+        return ahead;
+      }
+    }
+
+    return limit;
+  }
+
+  private _blocksStoppedExternal(index: number, npc: NpcVehicle): boolean {
+    const gate = this._gates[index];
+
+    if (npc.speed >= stoppedSpeedMps || !gate || gate.kind !== 'signals' || gate.entry || Math.abs(gate.lineDist) > atLineMetres || this._signalPhase(gate.edge) === 'green') {
+      return false;
+    }
+
+    return this._externals.some(
+      (external) =>
+        external.leadNpc === index &&
+        this._time - external.leadNpcTime <= leadMemorySeconds &&
+        external.speed < stoppedSpeedMps &&
+        Math.abs(wrapAngle(external.heading - npc.heading)) > crossingHeadingRadians,
+    );
+  }
+
   private _permitted(index: number, npc: NpcVehicle, gate: Gate): boolean {
     if (gate.holdDist < -0.05) {
       return true;
@@ -793,6 +1239,10 @@ export class TrafficSystem {
       return false;
     }
 
+    if (gate.entry && !this._entryOpen(gate.edge, gate.lineDist, npc.speed)) {
+      return false;
+    }
+
     const move = this._junctions.movements[gate.move];
 
     if (!move) {
@@ -811,10 +1261,10 @@ export class TrafficSystem {
       return false;
     }
 
-    return this._chainClear(move);
+    return this._chainClear(move, Math.max(0, gate.lineDist) + move.span, npc.speed);
   }
 
-  private _chainClear(move: Movement): boolean {
+  private _chainClear(move: Movement, distanceToExit: number, speed: number): boolean {
     const exit = this._network.edges[move.toEdge];
 
     if (!exit || !this._junctions.reserve[exit.toIndex]) {
@@ -829,6 +1279,10 @@ export class TrafficSystem {
     }
 
     if (control.kind === 'signals' && this._signalPhase(exit.index) !== 'green') {
+      return false;
+    }
+
+    if (control.kind === 'signals' && this._junctions.waitOverlap[exit.index] === true && !this._entryOpen(exit.index, distanceToExit + control.rearStopLimit - move.toZone, speed)) {
       return false;
     }
 
@@ -865,6 +1319,8 @@ export class TrafficSystem {
       const external = this._externals[externalIndex];
 
       if (external && this._externalConflicts(external, nodeIndex, move, ourDistance, ourEdge)) {
+        this._gateBlockedByExternal[index] = true;
+
         return false;
       }
     }
@@ -879,6 +1335,7 @@ export class TrafficSystem {
         !theirs ||
         theirs.node !== nodeIndex ||
         theirs.holdDist > 15 ||
+        theirs.entry ||
         other.claimMove === theirs.move ||
         (theirs.edge === move.fromEdge && theirs.lane === move.fromLane)
       ) {
@@ -990,13 +1447,25 @@ export class TrafficSystem {
       }
     }
 
+    const npc = this._npcs[index];
+
     for (const external of this._externals) {
+      if (npc && this._queuedBehind(external, gate.edge, npc.distance)) {
+        continue;
+      }
+
       if (this._externalThreat(external, gate.node, gate.level, gate.high, move)) {
+        this._gateBlockedByExternal[index] = true;
+
         return true;
       }
     }
 
     return false;
+  }
+
+  private _queuedBehind(external: TrackedExternal, edgeIndex: number, distance: number): boolean {
+    return external.projected && external.edgeIndex === edgeIndex && external.distance < distance && external.speed < stoppedSpeedMps;
   }
 
   private _externalThreat(external: TrackedExternal, nodeIndex: number, ourLevel: number, ourHigh: boolean, move: Movement): boolean {
@@ -1009,7 +1478,7 @@ export class TrafficSystem {
 
     const holdDist = control.rearStopLimit - external.distance;
 
-    if (holdDist < -frontReachMetres) {
+    if (holdDist < -external.frontReach) {
       return false;
     }
 
@@ -1027,6 +1496,10 @@ export class TrafficSystem {
     }
 
     if (level < 0 || !(level > ourLevel || (level === ourLevel && !ourHigh))) {
+      return false;
+    }
+
+    if (this._waitsForNarrowRoadFrom(external, move.fromEdge)) {
       return false;
     }
 
@@ -1084,7 +1557,7 @@ export class TrafficSystem {
       const first = this._firstOnLane(edgeIndex, lane, -1, npc.id);
 
       if (first) {
-        return base + first.distance >= need || first.speed > 2.5;
+        return base + first.distance >= need || first.speed > exitRoomSpeedMps;
       }
 
       base += edge.length;
@@ -1106,14 +1579,14 @@ export class TrafficSystem {
     return true;
   }
 
-  private _firstOnLane(edgeIndex: number, lane: number, after: number, ignoreId: number): Obstacle | null {
+  private _firstOnLane(edgeIndex: number, lane: number, after: number, ignoreId: number, viewer?: NpcVehicle): Obstacle | null {
     let best: Obstacle | null = null;
 
     for (const otherIndex of this._buckets[edgeIndex * laneStride + lane] ?? []) {
       const other = this._npcs[otherIndex];
 
       if (other && other.id !== ignoreId && other.distance > after + 0.01) {
-        best = { distance: other.distance, speed: other.speed };
+        best = { distance: other.distance, speed: other.speed, external: false };
         break;
       }
     }
@@ -1124,9 +1597,10 @@ export class TrafficSystem {
         external.edgeIndex === edgeIndex &&
         external.laneIndex === lane &&
         external.distance > after + 0.01 &&
-        (!best || external.distance < best.distance)
+        (!best || external.distance < best.distance) &&
+        (!viewer || isAheadOf(viewer, external.cx, external.cy))
       ) {
-        best = { distance: external.distance, speed: external.speed };
+        best = { distance: external.distance, speed: external.speed, external: true };
       }
     }
 
@@ -1219,18 +1693,34 @@ export class TrafficSystem {
     }
 
     const leader = this._leaderAlong(npc, segments);
+    const obstacle = this._corridor(index, npc, segments, candidates);
+    const narrowHold = this._externalOnNarrowRoadAhead(npc, segments);
+    const narrowHolding = Number.isFinite(narrowHold);
+    this._waitingOnExternal[index] =
+      (leader !== null && leader.external && leader.distance < waitingOnExternalMetres) ||
+      (obstacle !== null && obstacle.external && obstacle.distance < waitingOnExternalMetres) ||
+      (Number.isFinite(hold) && this._gateBlockedByExternal[index] === true) ||
+      (narrowHolding && narrowHold <= hold + 0.05);
 
     if (leader) {
       acceleration = Math.min(acceleration, idmAcceleration(speed, desired, leader.distance - vehicleLengthMetres, leader.speed));
       cap = Math.min(cap, leader.distance - minimumRearAxleGapMetres);
     }
 
+    if (narrowHolding && this._narrowHeld[index] !== true) {
+      this._narrowRoadHoldCount += 1;
+    }
+
+    this._narrowHeld[index] = narrowHolding;
+
+    if (narrowHold < hold) {
+      hold = narrowHold;
+    }
+
     if (Number.isFinite(hold) && hold >= -0.05) {
       acceleration = Math.min(acceleration, stopAcceleration(speed, hold, dt));
       cap = Math.min(cap, Math.max(0, hold));
     }
-
-    const obstacle = this._corridor(index, npc, segments, candidates);
 
     if (obstacle) {
       acceleration = Math.min(acceleration, idmAcceleration(speed, desired, obstacle.distance - 1, obstacle.speed));
@@ -1263,10 +1753,10 @@ export class TrafficSystem {
         return null;
       }
 
-      const first = this._firstOnLane(segment.edge, segment.lane, index === 0 ? npc.distance : -1, npc.id);
+      const first = this._firstOnLane(segment.edge, segment.lane, index === 0 ? npc.distance : -1, npc.id, index === 0 ? npc : undefined);
 
       if (first) {
-        return { distance: segment.base + first.distance, speed: first.speed };
+        return { distance: segment.base + first.distance, speed: first.speed, external: first.external };
       }
     }
 
@@ -1355,6 +1845,7 @@ export class TrafficSystem {
     }
 
     const limit = corridorRadius * corridorRadius;
+    const oncomingLimit = oncomingPassMetres * oncomingPassMetres;
     let segmentIndex = 0;
 
     for (let along = 0; along <= length; along += corridorStepMetres) {
@@ -1387,9 +1878,11 @@ export class TrafficSystem {
       for (const candidate of near) {
         const dx = candidate.x - px;
         const dy = candidate.y - py;
+        const relative = wrapAngle(candidate.heading - pose.heading);
+        const radiusSquared = candidate.npc < 0 && Math.abs(relative) > oncomingHeadingRadians ? oncomingLimit : limit;
 
-        if (dx * dx + dy * dy < limit) {
-          return { distance: along, speed: Math.max(0, candidate.speed * Math.cos(wrapAngle(candidate.heading - pose.heading))) };
+        if (dx * dx + dy * dy < radiusSquared) {
+          return { distance: along, speed: Math.max(0, candidate.speed * Math.cos(relative)), external: candidate.npc < 0 };
         }
       }
     }
@@ -1520,12 +2013,35 @@ export class TrafficSystem {
       }
 
       npc.stuckTime = npc.speed < stoppedSpeedMps ? npc.stuckTime + dt : 0;
+      const deadlocked = this._mutualWaitWithExternal(index, npc);
+      this._externalDeadlockSeconds[index] = deadlocked ? (this._externalDeadlockSeconds[index] ?? 0) + dt : 0;
+      this._redLineBlockSeconds[index] = this._blocksStoppedExternal(index, npc) ? (this._redLineBlockSeconds[index] ?? 0) + dt : 0;
+      const blockedTooLong = (this._redLineBlockSeconds[index] ?? 0) >= redLineBlockSeconds;
 
-      if (npc.stuckTime >= stuckTimeoutSeconds) {
+      if (npc.stuckTime >= stuckTimeoutSeconds || (this._externalDeadlockSeconds[index] ?? 0) >= externalDeadlockSeconds || blockedTooLong) {
         this._stuckRespawnCount += 1;
+
+        if (blockedTooLong) {
+          this._redLineBlockRespawnCount += 1;
+        } else if (npc.stuckTime < stuckTimeoutSeconds) {
+          this._externalDeadlockRespawnCount += 1;
+        }
+
+        this._externalDeadlockSeconds[index] = 0;
+        this._redLineBlockSeconds[index] = 0;
         this._respawn(npc);
       }
     }
+  }
+
+  private _mutualWaitWithExternal(index: number, npc: NpcVehicle): boolean {
+    if (npc.speed >= stoppedSpeedMps || this._waitingOnExternal[index] !== true) {
+      return false;
+    }
+
+    return this._externals.some(
+      (external) => external.leadNpc === index && this._time - external.leadNpcTime <= leadMemorySeconds && external.speed < stoppedSpeedMps,
+    );
   }
 
   private _respawn(npc: NpcVehicle): void {
@@ -1557,7 +2073,7 @@ export class TrafficSystem {
     this._writePose(npc);
   }
 
-  private _slotIsClear(slot: SpawnSlot, ignoreId: number): boolean {
+  private _slotIsClear(slot: SpawnSlot, ignoreId: number, besideExternals = false): boolean {
     const edge = this._network.edges[slot.edgeIndex];
     const pose = edge ? poseOnLane(edge, slot.distance, slot.laneIndex) : undefined;
 
@@ -1575,7 +2091,20 @@ export class TrafficSystem {
       }
     }
 
-    return this._farFromExternals(slot);
+    return besideExternals ? this._clearOfExternalBodies(pose) : this._farFromExternals(slot);
+  }
+
+  private _clearOfExternalBodies(pose: LanePoint | undefined): boolean {
+    if (!pose) {
+      return false;
+    }
+
+    const cx = pose.x + Math.cos(pose.heading) * centreOffsetMetres;
+    const cy = pose.y + Math.sin(pose.heading) * centreOffsetMetres;
+
+    return this._externals.every(
+      (external) => boxGap(external.cx, external.cy, external.heading, external.length / 2, external.width / 2, cx, cy, pose.heading, bodyHalfLengthMetres, bodyHalfWidthMetres) > 0,
+    );
   }
 
   private _farFromExternals(slot: SpawnSlot): boolean {
@@ -1599,24 +2128,29 @@ export class TrafficSystem {
       const edge = track.projected ? this._network.edges[track.edgeIndex] : undefined;
       const control = edge ? this._signals.controls[edge.index] : undefined;
 
-      if (edge && control && control.kind === 'stop' && Number.isFinite(control.rearStopLimit)) {
-        const nearLine =
-          track.speed < stoppedSpeedMps && track.distance >= control.rearStopLimit - 2 && track.distance <= control.stopDistance + 0.5;
+      const projectedNearLine =
+        edge !== undefined &&
+        control !== undefined &&
+        control.kind === 'stop' &&
+        Number.isFinite(control.rearStopLimit) &&
+        track.distance >= control.rearStopLimit - 2 &&
+        track.distance <= control.stopDistance + 0.5;
+      const pending = track.pendingStop;
+      const stopNode = projectedNearLine && edge ? edge.toIndex : pending && pending.lineAlong <= track.frontReach + stopSignReachMetres ? pending.node : -1;
 
-        if (nearLine) {
-          if (track.dwellNode !== edge.toIndex) {
-            track.dwellNode = edge.toIndex;
-            track.dwellTime = 0;
-          }
-
-          track.dwellTime += dt;
-
-          if (track.dwellTime >= stopDwellSeconds) {
-            track.satisfiedNodes.add(edge.toIndex);
-          }
-        } else if (track.speed >= stoppedSpeedMps) {
+      if (stopNode >= 0 && track.speed < stoppedSpeedMps) {
+        if (track.dwellNode !== stopNode) {
+          track.dwellNode = stopNode;
           track.dwellTime = 0;
         }
+
+        track.dwellTime += dt;
+
+        if (track.dwellTime >= stopDwellSeconds) {
+          track.satisfiedNodes.add(stopNode);
+        }
+      } else if (track.speed >= stoppedSpeedMps) {
+        track.dwellTime = 0;
       }
 
       for (const nodeIndex of [...track.satisfiedNodes]) {
@@ -1645,6 +2179,8 @@ export class TrafficSystem {
         speed: vehicle.speed,
         length: vehicle.length,
         width: vehicle.width,
+        centreAhead: centreOffsetMetres,
+        frontReach: frontReachMetres,
         cx: vehicle.x,
         cy: vehicle.y,
         edgeIndex: -1,
@@ -1654,15 +2190,32 @@ export class TrafficSystem {
         dwellNode: -1,
         dwellTime: 0,
         satisfiedNodes: new Set<number>(),
+        key: this._nextExternalKey,
+        lookRoute: [],
+        deniedCrossings: new Set<number>(),
+        routePlacement: null,
+        pendingStop: null,
+        leadNpc: -1,
+        leadNpcTime: Number.NEGATIVE_INFINITY,
+        narrowWaitEdge: -1,
+        narrowWaitTime: Number.NEGATIVE_INFINITY,
       };
+
+      if (track.key === this._nextExternalKey) {
+        this._nextExternalKey -= 1;
+      }
+
       track.x = vehicle.x;
       track.y = vehicle.y;
       track.heading = vehicle.heading;
       track.speed = Math.max(0, vehicle.speed);
       track.length = vehicle.length;
       track.width = vehicle.width;
-      track.cx = vehicle.x + Math.cos(vehicle.heading) * centreOffsetMetres;
-      track.cy = vehicle.y + Math.sin(vehicle.heading) * centreOffsetMetres;
+      track.centreAhead = vehicle.centreAheadMeters ?? centreOffsetMetres;
+      track.frontReach = track.centreAhead + vehicle.length / 2;
+      track.cx = vehicle.x + Math.cos(vehicle.heading) * track.centreAhead;
+      track.cy = vehicle.y + Math.sin(vehicle.heading) * track.centreAhead;
+      track.routePlacement = vehicle.routePlacement ?? null;
       this._externalById.set(vehicle.id, track);
       next.push(track);
     }
@@ -1683,7 +2236,7 @@ export class TrafficSystem {
       const edge = projection ? this._network.edges[projection.edgeIndex] : undefined;
 
       if (!projection || !edge) {
-        track.projected = false;
+        this._placeOnRoute(track);
         continue;
       }
 
@@ -1692,6 +2245,22 @@ export class TrafficSystem {
       track.distance = projection.distance;
       track.laneIndex = nearestTravelLane(edge, projection.offset);
     }
+  }
+
+  private _placeOnRoute(track: TrackedExternal): void {
+    const placement = track.routePlacement;
+    const edge = placement ? this._edgeById(placement.edgeId) : undefined;
+
+    if (!placement || !edge) {
+      track.projected = false;
+
+      return;
+    }
+
+    track.projected = true;
+    track.edgeIndex = edge.index;
+    track.distance = Math.min(Math.max(placement.distanceAlongEdge, 0), edge.length);
+    track.laneIndex = nearestTravelLane(edge, placement.laneOffsetMeters);
   }
 
   private _rebuildBuckets(): void {
@@ -1863,6 +2432,13 @@ export class TrafficSystem {
     const nodeIndex = edge.toIndex;
     let reason: StopReason | null = null;
 
+    if (travelled > 0.02 && this._entryHoldApplies(edge.index) && !this._entryOpen(edge.index, along, matched?.speed ?? 0)) {
+      result.stopReason = this._signalPhase(edge.index) === 'red' ? 'red' : 'yellow';
+      result.stopLineDistance = Math.max(0, travelled);
+
+      return;
+    }
+
     if (control.kind === 'signals') {
       const phase = this._signalPhase(edge.index);
 
@@ -1873,10 +2449,17 @@ export class TrafficSystem {
       }
     } else if (control.kind === 'stop' && !matched?.satisfiedNodes.has(nodeIndex)) {
       reason = 'stop-sign';
+
+      if (matched) {
+        matched.pendingStop = { node: nodeIndex, lineAlong: along };
+      }
     }
 
-    if (!reason && this._mustYield(nodeIndex, edge, move, levelOf(control.kind), matched)) {
+    const block = reason ? 'none' : this._yieldBlock(nodeIndex, edge, move, levelOf(control.kind), matched);
+
+    if (block !== 'none') {
       reason = 'yield';
+      result.stopBlockersWaiting = block === 'stopped';
     }
 
     if (reason) {
@@ -1885,27 +2468,35 @@ export class TrafficSystem {
     }
   }
 
-  private _mustYield(nodeIndex: number, edge: EdgeGeometry, move: Movement | undefined, level: number, matched: TrackedExternal | undefined): boolean {
+  private _yieldBlock(nodeIndex: number, edge: EdgeGeometry, move: Movement | undefined, level: number, matched: TrackedExternal | undefined): YieldBlock {
     const candidates = move ? [move] : (this._junctions.movementsByNode[nodeIndex] ?? [])
       .map((id) => this._junctions.movements[id])
       .filter((candidate): candidate is Movement => candidate !== undefined && candidate.fromEdge === edge.index && !candidate.reversing);
     const high = move ? move.turn === 'straight' || move.turn === 'right' : false;
+    let block: YieldBlock = 'none';
+    const note = (speed: number): boolean => {
+      block = speed >= stoppedSpeedMps ? 'moving' : 'stopped';
+
+      return block === 'moving';
+    };
 
     for (const ours of candidates) {
       const moves = this._entryMove[nodeIndex] ?? [];
       const owners = this._entryNpc[nodeIndex] ?? [];
 
       for (let entry = 0; entry < moves.length; entry += 1) {
-        if (this._entryConflicts(ours, owners[entry] ?? -1, moves[entry] ?? -1)) {
-          return true;
+        const owner = owners[entry] ?? -1;
+
+        if (!this._waitingOnUs(owner, ours) && this._entryConflicts(ours, owner, moves[entry] ?? -1) && note(this._npcs[owner]?.speed ?? 0)) {
+          return block;
         }
       }
 
       for (const externalIndex of this._entryExternals[nodeIndex] ?? []) {
         const external = this._externals[externalIndex];
 
-        if (external && external !== matched && this._externalConflicts(external, nodeIndex, ours, -1, -1)) {
-          return true;
+        if (external && external !== matched && this._externalConflicts(external, nodeIndex, ours, -1, -1) && note(external.speed)) {
+          return block;
         }
       }
 
@@ -1913,7 +2504,7 @@ export class TrafficSystem {
         const other = this._npcs[otherIndex];
         const theirs = this._gates[otherIndex];
 
-        if (!other || !theirs || theirs.node !== nodeIndex || other.claimMove === theirs.move) {
+        if (!other || !theirs || theirs.node !== nodeIndex || other.claimMove === theirs.move || this._waitingOnUs(otherIndex, ours)) {
           continue;
         }
 
@@ -1925,82 +2516,372 @@ export class TrafficSystem {
           continue;
         }
 
-        if (movementsConflict(this._junctions, ours.id, theirs.move)) {
-          return true;
+        if (movementsConflict(this._junctions, ours.id, theirs.move) && note(other.speed)) {
+          return block;
         }
       }
 
       for (const external of this._externals) {
-        if (external !== matched && this._externalThreat(external, nodeIndex, level, high, ours)) {
-          return true;
+        if (external !== matched && this._externalThreat(external, nodeIndex, level, high, ours) && note(external.speed)) {
+          return block;
         }
       }
     }
 
-    return false;
+    return block;
   }
 
-  private _leadOnRoute(
+  private _boxHold(
+    result: LookAheadResult,
     route: readonly number[],
-    offsets: readonly number[],
     startDistance: number,
     horizon: number,
-    origin: LanePoint,
     matched: TrackedExternal | undefined,
-  ): LookAheadResult['leadVehicle'] {
-    const others: { x: number; y: number; heading: number; speed: number }[] = [];
-    const reach = horizon + 12;
+    routeEnd: number | undefined,
+    body: VehicleBody,
+  ): void {
+    const speed = matched?.speed ?? 0;
+    let travelled = 0;
 
-    for (const npc of this._npcs) {
-      const x = npc.x + Math.cos(npc.heading) * centreOffsetMetres;
-      const y = npc.y + Math.sin(npc.heading) * centreOffsetMetres;
+    for (let routeIndex = 0; routeIndex < route.length; routeIndex += 1) {
+      const edge = this._network.edges[route[routeIndex] ?? -1];
 
-      if (Math.abs(x - origin.x) <= reach && Math.abs(y - origin.y) <= reach) {
-        others.push({ x, y, heading: npc.heading, speed: npc.speed });
+      if (!edge || travelled > horizon) {
+        return;
+      }
+
+      const fromDistance = routeIndex === 0 ? startDistance : 0;
+      const exit = this._network.edges[route[routeIndex + 1] ?? -1];
+      const control = this._signals.controls[edge.index];
+
+      if (exit && control && Number.isFinite(control.stopDistance) && this._junctions.reserve[edge.toIndex]) {
+        const lineAlong = travelled + control.stopDistance - fromDistance;
+        const holdAlong = lineAlong - frontReachOf(body);
+
+        if (holdAlong >= -0.25) {
+          const exitStart = travelled + edge.length - fromDistance;
+          const canStop = holdAlong <= 0.05 || (speed * speed) / (2 * holdAlong) <= releaseDecel;
+          const endOnExit = routeIndex + 1 === route.length - 1 ? routeEnd : undefined;
+          const oncoming = this._oncomingOnNarrowRoad(exit);
+          const leadBlocks = this._leadBlocksExit(result.leadVehicle, holdAlong, exitStart, exit, endOnExit) || oncoming;
+          const reason: BoxHoldReason | null = !this._exitChainClear(exit, endOnExit, exitStart, speed) ? 'red' : leadBlocks ? 'lead' : null;
+
+          if (reason && canStop) {
+            result.boxHoldDistance = Math.max(0, lineAlong);
+            result.boxHoldReason = reason;
+          }
+
+          const closeToHold = Math.max(0, holdAlong) <= Math.max(narrowClaimReachMetres, speed * narrowClaimSeconds);
+
+          if (matched && canStop && closeToHold && (oncoming || matched.narrowWaitEdge === exit.index)) {
+            matched.narrowWaitEdge = exit.index;
+            matched.narrowWaitTime = this._time;
+          }
+
+          return;
+        }
+      }
+
+      travelled += Math.max(0, edge.length - fromDistance);
+    }
+  }
+
+  private _oncomingOnNarrowRoad(exit: EdgeGeometry): boolean {
+    const opposite = exit.oppositeIndex;
+
+    if (opposite < 0 || exit.width >= narrowRoadMetres) {
+      return false;
+    }
+
+    return this._npcs.some((npc) => npc.edgeIndex === opposite);
+  }
+
+  private _waitsForNarrowRoadFrom(external: TrackedExternal, edgeIndex: number): boolean {
+    const waitEdge = this._network.edges[external.narrowWaitEdge];
+
+    return waitEdge !== undefined && waitEdge.oppositeIndex === edgeIndex && this._time - external.narrowWaitTime <= leadMemorySeconds;
+  }
+
+  private _claimsNarrowRoad(external: TrackedExternal, edgeIndex: number): boolean {
+    const waiting = external.narrowWaitEdge === edgeIndex && this._time - external.narrowWaitTime <= leadMemorySeconds;
+
+    return waiting || (external.projected && external.edgeIndex === edgeIndex);
+  }
+
+  private _externalOnNarrowRoadAhead(npc: NpcVehicle, segments: readonly Segment[]): number {
+    for (let index = 1; index < segments.length; index += 1) {
+      const segment = segments[index];
+      const previous = segments[index - 1];
+      const edge = segment ? this._network.edges[segment.edge] : undefined;
+
+      if (!segment || !previous || !edge || segment.base > gateLookMetres) {
+        return Number.POSITIVE_INFINITY;
+      }
+
+      if (edge.oppositeIndex < 0 || edge.width >= narrowRoadMetres || !this._externals.some((external) => this._claimsNarrowRoad(external, edge.oppositeIndex))) {
+        continue;
+      }
+
+      const control = this._signals.controls[previous.edge];
+      const hold = control && Number.isFinite(control.rearStopLimit) ? previous.base + control.rearStopLimit : segment.base - frontReachMetres;
+      const canStop = hold >= -0.25 && (hold <= 0.05 || (npc.speed * npc.speed) / (2 * hold) <= releaseDecel);
+
+      return canStop ? Math.max(0, hold) : Number.POSITIVE_INFINITY;
+    }
+
+    return Number.POSITIVE_INFINITY;
+  }
+
+  private _leadBlocksExit(lead: LookAheadResult['leadVehicle'], holdAlong: number, exitStart: number, exit: EdgeGeometry, endOnExit: number | undefined): boolean {
+    if (!lead || lead.speed > exitRoomSpeedMps || lead.distance <= holdAlong + 0.5) {
+      return false;
+    }
+
+    const exitRoom = (this._junctions.startZone[exit.index] ?? 0) + exitClearMetres + vehicleLengthMetres + 1;
+    const need = endOnExit === undefined ? exitRoom : Math.min(exitRoom, endOnExit + vehicleLengthMetres + 1);
+
+    return lead.distance - exitStart < need;
+  }
+
+  private _exitChainClear(exit: EdgeGeometry, endOnExit: number | undefined, exitStart: number, speed: number): boolean {
+    const control = this._signals.controls[exit.index];
+    const startZone = this._junctions.startZone[exit.index] ?? 0;
+
+    if (!control || !this._junctions.reserve[exit.toIndex] || control.rearStopLimit >= startZone + exitClearMetres || (endOnExit !== undefined && endOnExit < control.rearStopLimit)) {
+      return true;
+    }
+
+    if (control.kind !== 'signals') {
+      return true;
+    }
+
+    if (this._junctions.waitOverlap[exit.index] === true) {
+      return this._entryOpen(exit.index, exitStart + control.rearStopLimit, speed);
+    }
+
+    return this._signalPhase(exit.index) === 'green';
+  }
+
+  private _waitingOnUs(index: number, ours: Movement): boolean {
+    const npc = this._npcs[index];
+
+    if (!npc || this._waitingOnExternal[index] !== true || npc.speed >= stoppedSpeedMps) {
+      return false;
+    }
+
+    return !sweepNear(ours, npc.x + Math.cos(npc.heading) * centreOffsetMetres, npc.y + Math.sin(npc.heading) * centreOffsetMetres, stationaryFootprint);
+  }
+
+  private _routePath(
+    route: readonly number[],
+    lanes: readonly number[],
+    planned: readonly (readonly PlannedLaneSample[] | undefined)[],
+    startDistance: number,
+    startOffset: number,
+    horizon: number,
+    origin: LanePoint,
+  ): DrivenPath {
+    this._routePathCount = 0;
+    let travelled = 0;
+    let fromDistance = startDistance;
+
+    for (let routeIndex = 0; routeIndex < lanes.length && travelled <= horizon; routeIndex += 1) {
+      const edge = this._network.edges[route[routeIndex] ?? -1];
+
+      if (!edge) {
+        break;
+      }
+
+      const lane = lanes[routeIndex] ?? 0;
+      const move = this._junctions.movements[findMovement(this._junctions, edge.index, lane, route[routeIndex + 1] ?? -1)];
+      const turning = move !== undefined && move.span > 0 && routeIndex + 1 < lanes.length;
+      const endDistance = turning ? edge.length - move.fromZone : edge.length;
+
+      for (let distance = fromDistance + routePathStepMetres; distance < endDistance; distance += routePathStepMetres) {
+        const offset = routeIndex === 0 ? startOffset : (offsetAlong(planned[routeIndex], distance) ?? edge.laneOffsets[lane] ?? 0);
+        const pose = poseWithOffset(edge, distance, offset);
+        this._pushRoutePoint(pose.x, pose.y, pose.heading, travelled + distance - fromDistance);
+      }
+
+      travelled += Math.max(0, endDistance - fromDistance);
+
+      if (!turning) {
+        fromDistance = 0;
+        continue;
+      }
+
+      const samples = move.px.length;
+
+      for (let index = 0; index < samples; index += 1) {
+        const along = samples > 1 ? (move.span * index) / (samples - 1) : 0;
+        this._pushRoutePoint(move.px[index] ?? 0, move.py[index] ?? 0, move.ph[index] ?? 0, travelled + along);
+      }
+
+      travelled += move.span;
+      fromDistance = move.toZone;
+    }
+
+    return {
+      x: origin.x,
+      y: origin.y,
+      heading: origin.heading,
+      pointX: this._routePathX,
+      pointY: this._routePathY,
+      pointHeading: this._routePathHeading,
+      pointDistance: this._routePathDistance,
+      startIndex: 0,
+      endIndex: this._routePathCount,
+      startDistance: 0,
+    };
+  }
+
+  private _pushRoutePoint(x: number, y: number, heading: number, distance: number): void {
+    const index = this._routePathCount;
+
+    if (index >= routePathCapacity) {
+      return;
+    }
+
+    this._routePathX[index] = x;
+    this._routePathY[index] = y;
+    this._routePathHeading[index] = heading;
+    this._routePathDistance[index] = distance;
+    this._routePathCount = index + 1;
+  }
+
+  private _obstacleOnPath(path: DrivenPath, body: VehicleBody, horizon: number, matched: TrackedExternal | undefined): LookAheadLead | null {
+    const reach = horizon + body.lengthMeters + obstacleReachSlackMetres;
+    let bestTravel = Number.POSITIVE_INFINITY;
+    let bestSpeed = 0;
+    let bestNpc = -1;
+
+    for (let index = 0; index < this._npcs.length; index += 1) {
+      const npc = this._npcs[index];
+
+      if (!npc || Math.abs(npc.x - path.x) > reach || Math.abs(npc.y - path.y) > reach) {
+        continue;
+      }
+
+      const cx = npc.x + Math.cos(npc.heading) * centreOffsetMetres;
+      const cy = npc.y + Math.sin(npc.heading) * centreOffsetMetres;
+      const travel = this._firstContact(path, body, Math.min(horizon, bestTravel), cx, cy, npc.heading, bodyHalfLengthMetres, bodyHalfWidthMetres);
+
+      if (travel < bestTravel) {
+        bestTravel = travel;
+        bestSpeed = Math.max(0, npc.speed * Math.cos(wrapAngle(npc.heading - this._contactHeading)));
+        bestNpc = index;
       }
     }
 
     for (const external of this._externals) {
-      if (external !== matched && Math.abs(external.cx - origin.x) <= reach && Math.abs(external.cy - origin.y) <= reach) {
-        others.push({ x: external.cx, y: external.cy, heading: external.heading, speed: external.speed });
+      if (external === matched || Math.abs(external.x - path.x) > reach || Math.abs(external.y - path.y) > reach) {
+        continue;
+      }
+
+      const travel = this._firstContact(path, body, Math.min(horizon, bestTravel), external.cx, external.cy, external.heading, external.length / 2, external.width / 2);
+
+      if (travel < bestTravel) {
+        bestTravel = travel;
+        bestSpeed = Math.max(0, external.speed * Math.cos(wrapAngle(external.heading - this._contactHeading)));
+        bestNpc = -1;
       }
     }
 
-    let best: LookAheadResult['leadVehicle'] = null;
-
-    for (const other of others) {
-      let travelled = 0;
-
-      for (let routeIndex = 0; routeIndex < offsets.length; routeIndex += 1) {
-        const edge = this._network.edges[route[routeIndex] ?? -1];
-
-        if (!edge || travelled > horizon) {
-          break;
-        }
-
-        const fromDistance = routeIndex === 0 ? startDistance : 0;
-        const projection = projectOntoEdge(edge, other.x, other.y);
-        const overshoot = Math.sqrt(Math.max(0, projection.lateral * projection.lateral - projection.offset * projection.offset));
-        const relative = wrapAngle(other.heading - projection.heading);
-        const lengthwise = 2.25 * Math.abs(Math.cos(relative)) + 0.9 * Math.abs(Math.sin(relative));
-        const sideways = 0.9 * Math.abs(Math.cos(relative)) + 2.25 * Math.abs(Math.sin(relative));
-        const lateralGap = Math.abs(projection.offset - (offsets[routeIndex] ?? 0)) - sideways;
-
-        if (overshoot < 1 && lateralGap < 1.2) {
-          const along = travelled + projection.distance - fromDistance - lengthwise + 1;
-
-          if (along > 0.2 && along <= horizon && (!best || along < best.distance)) {
-            best = { distance: along, speed: Math.max(0, other.speed * Math.cos(relative)) };
-          }
-
-          break;
-        }
-
-        travelled += Math.max(0, edge.length - fromDistance);
-      }
+    if (matched) {
+      matched.leadNpc = bestNpc;
+      matched.leadNpcTime = this._time;
     }
 
-    return best;
+    return Number.isFinite(bestTravel) ? { distance: bestTravel + obstacleMarginMetres + vehicleLengthMetres, speed: bestSpeed } : null;
+  }
+
+  private _firstContact(
+    path: DrivenPath,
+    body: VehicleBody,
+    limit: number,
+    cx: number,
+    cy: number,
+    heading: number,
+    halfLength: number,
+    halfWidth: number,
+  ): number {
+    const ourHalfLength = body.lengthMeters / 2;
+    const ourHalfWidth = body.widthMeters / 2;
+    const ahead = body.centreAheadMeters;
+    const startX = path.x + Math.cos(path.heading) * ahead;
+    const startY = path.y + Math.sin(path.heading) * ahead;
+
+    if ((cx - startX) * Math.cos(path.heading) + (cy - startY) * Math.sin(path.heading) <= 0) {
+      return Number.POSITIVE_INFINITY;
+    }
+
+    const clearance = Math.hypot(ourHalfLength, ourHalfWidth) + Math.hypot(halfLength, halfWidth) + obstacleMarginMetres;
+    const startGap = this._pathGap(path, -1, body, cx, cy, heading, halfLength, halfWidth);
+
+    if (startGap < obstacleMarginMetres) {
+      this._contactHeading = path.heading;
+
+      return 0;
+    }
+
+    let previousIndex = -1;
+    let previousTravel = 0;
+    let previousGap = startGap;
+    let index = path.startIndex;
+
+    while (index < path.endIndex) {
+      const travel = (path.pointDistance[index] ?? 0) - path.startDistance;
+
+      if (travel > limit) {
+        return Number.POSITIVE_INFINITY;
+      }
+
+      const pointHeading = path.pointHeading[index] ?? 0;
+      const centreX = (path.pointX[index] ?? 0) + Math.cos(pointHeading) * ahead;
+      const centreY = (path.pointY[index] ?? 0) + Math.sin(pointHeading) * ahead;
+      const spare = Math.hypot(centreX - cx, centreY - cy) - clearance;
+
+      if (spare > 0) {
+        const skipTo = travel + spare / sweptCentreStretch;
+        previousIndex = index;
+        previousTravel = travel;
+        previousGap = Number.NaN;
+        index += 1;
+
+        while (index < path.endIndex && (path.pointDistance[index] ?? 0) - path.startDistance < skipTo) {
+          previousIndex = index;
+          previousTravel = (path.pointDistance[index] ?? 0) - path.startDistance;
+          index += 1;
+        }
+
+        continue;
+      }
+
+      const gap = boxGap(centreX, centreY, pointHeading, ourHalfLength, ourHalfWidth, cx, cy, heading, halfLength, halfWidth);
+
+      if (gap < obstacleMarginMetres) {
+        const before = Number.isNaN(previousGap) ? this._pathGap(path, previousIndex, body, cx, cy, heading, halfLength, halfWidth) : previousGap;
+        const share = before - gap > 1e-9 ? Math.min(1, Math.max(0, (before - obstacleMarginMetres) / (before - gap))) : 1;
+        this._contactHeading = pointHeading;
+
+        return Math.min(limit, previousTravel + share * (travel - previousTravel));
+      }
+
+      previousIndex = index;
+      previousTravel = travel;
+      previousGap = gap;
+      index += 1;
+    }
+
+    return Number.POSITIVE_INFINITY;
+  }
+
+  private _pathGap(path: DrivenPath, index: number, body: VehicleBody, cx: number, cy: number, heading: number, halfLength: number, halfWidth: number): number {
+    const pointHeading = index < 0 ? path.heading : (path.pointHeading[index] ?? 0);
+    const pointX = (index < 0 ? path.x : (path.pointX[index] ?? 0)) + Math.cos(pointHeading) * body.centreAheadMeters;
+    const pointY = (index < 0 ? path.y : (path.pointY[index] ?? 0)) + Math.sin(pointHeading) * body.centreAheadMeters;
+
+    return boxGap(pointX, pointY, pointHeading, body.lengthMeters / 2, body.widthMeters / 2, cx, cy, heading, halfLength, halfWidth);
   }
 
   private _routeFrom(query: LookAheadQuery): number[] {
@@ -2024,6 +2905,17 @@ export class TrafficSystem {
     }
 
     return route.map((edgeId) => this._network.edgeIndexById.get(edgeId) ?? -1);
+  }
+
+  private _plannedOffsetsFrom(query: LookAheadQuery): (readonly PlannedLaneSample[] | undefined)[] {
+    const plannedLanes = query.plannedLanes;
+    const start = query.edgeIds.indexOf(query.edgeId);
+
+    if (!plannedLanes || plannedLanes.length !== query.edgeIds.length || start < 0) {
+      return [];
+    }
+
+    return plannedLanes.slice(start, start + 48).map((samples) => (samples.length > 0 ? samples : undefined));
   }
 
   private _matchExternal(x: number, y: number): TrackedExternal | undefined {
@@ -2071,6 +2963,45 @@ export class TrafficSystem {
 
     return index === undefined ? undefined : this._network.edges[index];
   }
+}
+
+function offsetAlong(samples: readonly PlannedLaneSample[] | undefined, distance: number): number | undefined {
+  const first = samples?.[0];
+
+  if (!samples || !first) {
+    return undefined;
+  }
+
+  if (distance <= first.distanceAlongEdge) {
+    return first.offsetMeters;
+  }
+
+  for (let index = 1; index < samples.length; index += 1) {
+    const before = samples[index - 1];
+    const after = samples[index];
+
+    if (!before || !after || distance > after.distanceAlongEdge) {
+      continue;
+    }
+
+    const span = after.distanceAlongEdge - before.distanceAlongEdge;
+    const share = span > 1e-9 ? (distance - before.distanceAlongEdge) / span : 1;
+
+    return before.offsetMeters + (after.offsetMeters - before.offsetMeters) * share;
+  }
+
+  return samples[samples.length - 1]?.offsetMeters;
+}
+
+function frontReachOf(body: VehicleBody): number {
+  return body.centreAheadMeters + body.lengthMeters / 2;
+}
+
+function isAheadOf(npc: NpcVehicle, x: number, y: number): boolean {
+  const centreX = npc.x + Math.cos(npc.heading) * centreOffsetMetres;
+  const centreY = npc.y + Math.sin(npc.heading) * centreOffsetMetres;
+
+  return (x - centreX) * Math.cos(npc.heading) + (y - centreY) * Math.sin(npc.heading) > 0;
 }
 
 function levelOf(kind: ApproachKind): number {
