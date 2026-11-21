@@ -103,6 +103,12 @@ export interface ObstacleQuery {
   horizonMeters: number;
 }
 
+export interface JunctionAhead {
+  nodeId: number;
+  distanceMeters: number;
+  clear: boolean;
+}
+
 export interface PlannedLaneSample {
   distanceAlongEdge: number;
   offsetMeters: number;

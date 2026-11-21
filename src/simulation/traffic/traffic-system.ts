@@ -44,11 +44,13 @@ import type {
   DrivenPath,
   ExternalRoutePlacement,
   ExternalVehicle,
+  JunctionAhead,
   LookAheadLead,
   LookAheadQuery,
   LookAheadResult,
   NetworkPlacement,
   NpcVehicleState,
+  ObstacleQuery,
   PlannedLaneSample,
   SignalHeadState,
   SignalPhase,
@@ -183,6 +185,8 @@ const leadMemorySeconds = 0.5;
 const signalScanSeconds = 0.25;
 const entryHoldGapMetres = 0.3;
 const crossingHeadingRadians = Math.PI / 4;
+const junctionSearchSlackMetres = 30;
+const junctionWatchMetres = 25;
 const entryCreepSpeedMps = 2;
 const entrySlackSeconds = 2;
 const entryScanLimitSeconds = 20;
@@ -396,6 +400,50 @@ export class TrafficSystem {
     this._boxHold(result, route, query.distanceAlongEdge, horizon, matched, routeEnd, body);
 
     return result;
+  }
+
+  public obstacleAhead(query: ObstacleQuery): LookAheadLead | null {
+    const matched = this._matchExternal(query.drivenPath.x, query.drivenPath.y);
+
+    return this._obstacleOnPath(query.drivenPath, query.body, Math.max(0, query.horizonMeters), matched);
+  }
+
+  public junctionAhead(query: ObstacleQuery): JunctionAhead | null {
+    const path = query.drivenPath;
+    const horizon = Math.max(0, query.horizonMeters);
+    const front = frontReachOf(query.body);
+    const reach = horizon + front + junctionSearchSlackMetres;
+    const nearby: number[] = [];
+
+    for (const node of this._network.nodes) {
+      if (this._junctions.reserve[node.index] && Math.abs(node.x - path.x) <= reach && Math.abs(node.y - path.y) <= reach && this._nodeControlled(node.index)) {
+        nearby.push(node.index);
+      }
+    }
+
+    const inside = (x: number, y: number, heading: number, nodeIndex: number): boolean => {
+      const node = this._network.nodes[nodeIndex];
+      const radius = this._junctions.boxRadius[nodeIndex] ?? 0;
+
+      return node !== undefined && Math.hypot(x + Math.cos(heading) * front - node.x, y + Math.sin(heading) * front - node.y) <= radius;
+    };
+    const candidates = nearby.filter((nodeIndex) => !inside(path.x, path.y, path.heading, nodeIndex));
+
+    for (let index = path.startIndex; index < path.endIndex && candidates.length > 0; index += 1) {
+      const travel = (path.pointDistance[index] ?? 0) - path.startDistance;
+
+      if (travel > horizon) {
+        break;
+      }
+
+      for (const nodeIndex of candidates) {
+        if (inside(path.pointX[index] ?? 0, path.pointY[index] ?? 0, path.pointHeading[index] ?? 0, nodeIndex)) {
+          return { nodeId: this._network.nodes[nodeIndex]?.id ?? -1, distanceMeters: Math.max(0, travel) + front, clear: this._junctionClear(nodeIndex, path) };
+        }
+      }
+    }
+
+    return null;
   }
 
   public approachControl(edgeId: number): ApproachKind {
@@ -1077,6 +1125,43 @@ export class TrafficSystem {
     }
 
     return Number.POSITIVE_INFINITY;
+  }
+
+  private _junctionClear(nodeIndex: number, path: DrivenPath): boolean {
+    const node = this._network.nodes[nodeIndex];
+
+    if (!node) {
+      return false;
+    }
+
+    const radius = (this._junctions.boxRadius[nodeIndex] ?? 0) + junctionWatchMetres;
+    const approaching = (x: number, y: number, heading: number, speed: number): boolean => {
+      const distance = Math.hypot(x - node.x, y - node.y);
+
+      if (distance > radius) {
+        return false;
+      }
+
+      const inBox = distance <= (this._junctions.boxRadius[nodeIndex] ?? 0);
+
+      return inBox || (speed > stoppedSpeedMps && (node.x - x) * Math.cos(heading) + (node.y - y) * Math.sin(heading) > 0);
+    };
+
+    if (this._npcs.some((npc) => approaching(npc.x, npc.y, npc.heading, npc.speed))) {
+      return false;
+    }
+
+    return this._externals.every((external) => Math.hypot(external.x - path.x, external.y - path.y) < 1 || !approaching(external.x, external.y, external.heading, external.speed));
+  }
+
+  private _nodeControlled(nodeIndex: number): boolean {
+    const node = this._network.nodes[nodeIndex];
+
+    return node !== undefined && node.incoming.some((edgeIndex) => {
+      const kind = this._signals.controls[edgeIndex]?.kind;
+
+      return kind === 'signals' || kind === 'stop' || kind === 'yield';
+    });
   }
 
   private _entryHoldApplies(edgeIndex: number): boolean {

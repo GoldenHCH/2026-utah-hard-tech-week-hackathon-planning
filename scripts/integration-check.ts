@@ -150,6 +150,7 @@ const yieldBlockerCheck = { otherId: 'priority-car', creditSeconds: 1.5, movingS
 const offEdgeStop = { edgeId: 56, x: -106.3, y: -353.8, heading: Math.PI, distance: 216.71, laneOffset: 8.75 };
 const offEdgeReleaseSeconds = 1.5;
 const farOffRouteMeters = 50;
+const unplaced = { obstacleAheadMeters: 20, maxHalfEdgeMeters: 80, releaseLimitSeconds: 5, holdShortMeters: 1 };
 const mutualWaitCase = { vehicleCount: 140, seed: 7, idleSeconds: 250, maxStopSeconds: 60 };
 const browserFrameRealSeconds = 0.1;
 const browserIdleFramesBeforeDemo = 30;
@@ -1868,6 +1869,88 @@ function checkWrongWayPlacement(world: World): void {
   );
 }
 
+function wrongWayPath(edge: WorldEdge, fromDistance: number): IDrivablePath {
+  const points: IDrivablePath['points'] = [];
+
+  for (let along = 0; along <= fromDistance; along += 1) {
+    const pose = poseAlong(edge, fromDistance - along, 0);
+    points.push({ x: pose.x, y: pose.y, heading: pose.heading + Math.PI, curvature: 0, distanceAlongPath: along, speedLimitMps: 10, isTighterThanVehicle: false });
+  }
+
+  return { points, totalLengthMeters: fromDistance };
+}
+
+function checkUnplacedSensing(world: World): void {
+  const traffic = createTrafficSystem(world, { seed: 1, vehicleCount: 0 });
+  const route = [String(wrongWay.farRouteEdgeId)];
+  const edge = world.data.edges.find(
+    (candidate) =>
+      candidate.oppositeEdgeId === undefined &&
+      candidate.length > 2 * wrongWay.clearOfEndsMeters &&
+      candidate.length < 2 * unplaced.maxHalfEdgeMeters &&
+      world.incomingEdges(candidate.from).some((incoming) => traffic.approachControl(incoming.id) !== 'none') &&
+      !world.data.edges.some((other) => other.id !== candidate.id && projectLateral(other.points, poseAlong(candidate, candidate.length / 2, 0).x, poseAlong(candidate, candidate.length / 2, 0).y) < other.width / 2 + 3),
+  );
+
+  if (!edge) {
+    record('off-route with no placement: obstacles and junctions still handled', false, 'no one-way edge into a controlled junction to test on');
+
+    return;
+  }
+
+  const start = edge.length / 2;
+  const path = wrongWayPath(edge, start);
+  const first = path.points[0];
+  const ahead = path.points[unplaced.obstacleAheadMeters];
+
+  if (!first || !ahead) {
+    record('off-route with no placement: obstacles and junctions still handled', false, `edge ${edge.id} too short`);
+
+    return;
+  }
+
+  const link = new RobotaxiTrafficLink(world, traffic);
+  const vehicle: IVehicleState = { x: first.x, y: first.y, heading: first.heading, speed: 0, steeringAngle: 0 };
+  const obstacle: ExternalVehicle = { id: sweptObstacle.id, x: ahead.x, y: ahead.y, heading: ahead.heading, speed: 0, length: 4.5, width: 1.8 };
+  traffic.step(0.1, [link.externalVehicle(vehicle), obstacle]);
+  const placement = traffic.locate(vehicle.x, vehicle.y, vehicle.heading);
+  const blocked = link.sense(vehicle, route, null, path);
+  traffic.step(0.1, [link.externalVehicle(vehicle)]);
+  const open = link.sense(vehicle, route, null, path);
+  const stopAt = open?.stopDistanceMeters ?? null;
+  const hold = stopAt === null ? undefined : [...path.points].reverse().find((point) => point.distanceAlongPath <= stopAt - robotaxiFrontMeters - unplaced.holdShortMeters);
+  let released: number | null = null;
+  let heldAtLine = false;
+
+  if (hold) {
+    const waiting: IVehicleState = { x: hold.x, y: hold.y, heading: hold.heading, speed: 0, steeringAngle: 0 };
+
+    for (let elapsed = 0; elapsed < unplaced.releaseLimitSeconds && released === null; elapsed += 0.1) {
+      traffic.step(0.1, [link.externalVehicle(waiting)]);
+
+      const stopReason = link.sense(waiting, route, null, path)?.stopReason ?? null;
+      heldAtLine = heldAtLine || stopReason === 'stop-sign';
+
+      if (heldAtLine && stopReason === null) {
+        released = elapsed;
+      }
+    }
+  }
+
+  const leadSeen = blocked?.lead ?? null;
+  record(
+    'off-route with no placement: obstacles and junctions still handled',
+    placement === null &&
+      leadSeen !== null &&
+      leadSeen.distanceMeters - defaultTrafficGovernorParameters.leadBodyLengthMeters <= unplaced.obstacleAheadMeters &&
+      open?.stopReason === 'stop-sign' &&
+      stopAt !== null &&
+      stopAt <= start + robotaxiFrontMeters &&
+      released !== null,
+    `robotaxi facing the wrong way on one-way edge ${edge.id}, route out of reach (${placement ? 'placed' : 'no placement'}): stopped car ${unplaced.obstacleAheadMeters} m ahead on its path ${leadSeen ? `seen, gap ${(leadSeen.distanceMeters - defaultTrafficGovernorParameters.leadBodyLengthMeters).toFixed(1)} m` : 'not seen'}; controlled junction at node ${edge.from} ${open?.stopReason ? `treated as an all-way stop ${stopAt?.toFixed(1)} m ahead` : 'ignored'}, released ${released === null ? 'never' : `${released.toFixed(1)} s after stopping at it with the box clear`}`,
+  );
+}
+
 function projectLateral(points: readonly Point[], x: number, y: number): number {
   let best = Number.POSITIVE_INFINITY;
 
@@ -1993,6 +2076,7 @@ function main(): void {
   checkExceptionWaits(world, checkStopLineClearance(world));
   checkRedLineBackstop(world);
   checkWrongWayPlacement(world);
+  checkUnplacedSensing(world);
   checkDeadlockRespawn(world);
   checkYieldRelease(world);
   checkPredictionPhaseSweep(world);

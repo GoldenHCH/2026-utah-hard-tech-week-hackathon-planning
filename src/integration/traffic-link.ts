@@ -33,6 +33,9 @@ const onEdgeLateralMeters = 8;
 const edgeEndSlackMeters = 0.5;
 const maxRouteLateralMeters = 15;
 const laneSampleSpacingMeters = 5;
+const unplacedStopSpeedMps = 0.2;
+const unplacedStopReachMeters = 1.5;
+const unplacedDwellSeconds = 1;
 
 export class RobotaxiTrafficLink {
   private readonly world: World;
@@ -45,6 +48,8 @@ export class RobotaxiTrafficLink {
   private routeIndex = 0;
   private lastResult: LookAheadResult | null = null;
   private lastProjection: IRouteProjection | null = null;
+  private readonly unplacedStops = new Map<number, number>();
+  private readonly unplacedCleared = new Set<number>();
   private pathSource: IDrivablePath | null = null;
   private pathCursor = 0;
   private readonly driven: DrivenPath = {
@@ -112,8 +117,11 @@ export class RobotaxiTrafficLink {
     if (!placement) {
       this.lastResult = null;
 
-      return null;
+      return drivenPath && route ? this.senseUnplaced(vehicle, drivenPath) : null;
     }
+
+    this.unplacedStops.clear();
+    this.unplacedCleared.clear();
 
     const result = this.traffic.lookAhead({
       edgeIds: projection ? this.routeEdgeIds : [placement.edgeId],
@@ -135,6 +143,39 @@ export class RobotaxiTrafficLink {
       lead: result.leadVehicle ? { distanceMeters: result.leadVehicle.distance, speedMps: result.leadVehicle.speed } : null,
       boxHold:
         result.boxHoldDistance !== null && result.boxHoldReason !== null ? { distanceMeters: result.boxHoldDistance, cause: result.boxHoldReason } : null,
+    };
+  }
+
+  private senseUnplaced(vehicle: IVehicleState, drivenPath: DrivenPath): ITrafficSituation {
+    const query = { drivenPath, body: robotaxiBody, horizonMeters: lookAheadHorizonMeters };
+    const lead = this.traffic.obstacleAhead(query);
+    const junction = this.traffic.junctionAhead(query);
+    const now = this.traffic.timeSeconds();
+    let stopDistanceMeters: number | null = null;
+
+    if (junction && !this.unplacedCleared.has(junction.nodeId)) {
+      const atLine = vehicle.speed < unplacedStopSpeedMps && junction.distanceMeters <= robotaxiCentreAheadMeters + robotaxiLengthMeters / 2 + unplacedStopReachMeters;
+      const stoppedAt = this.unplacedStops.get(junction.nodeId);
+
+      if (!atLine) {
+        this.unplacedStops.delete(junction.nodeId);
+      } else if (stoppedAt === undefined) {
+        this.unplacedStops.set(junction.nodeId, now);
+      }
+
+      if (atLine && stoppedAt !== undefined && now - stoppedAt >= unplacedDwellSeconds && junction.clear) {
+        this.unplacedCleared.add(junction.nodeId);
+      } else {
+        stopDistanceMeters = junction.distanceMeters;
+      }
+    }
+
+    return {
+      stopDistanceMeters,
+      stopReason: stopDistanceMeters === null ? null : 'stop-sign',
+      stopBlockersWaiting: false,
+      lead: lead ? { distanceMeters: lead.distance, speedMps: lead.speed } : null,
+      boxHold: null,
     };
   }
 

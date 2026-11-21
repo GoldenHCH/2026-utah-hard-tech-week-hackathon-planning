@@ -6,6 +6,7 @@ export type {
   DrivenPath,
   ExternalRoutePlacement,
   ExternalVehicle,
+  JunctionAhead,
   LookAheadLead,
   LookAheadQuery,
   LookAheadResult,
