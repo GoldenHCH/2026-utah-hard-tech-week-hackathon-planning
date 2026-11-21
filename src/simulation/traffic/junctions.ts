@@ -61,6 +61,8 @@ export const centreOffsetMetres = 1.25;
 export const frontReachMetres = 3.5;
 export const conflictMetres = 3.4;
 export const exitClearMetres = 1.5;
+export const bodyHalfLengthMetres = 2.25;
+export const bodyHalfWidthMetres = 0.9;
 
 const sampleSpacingMetres = 0.5;
 const holdClearanceMetres = 3.0;
@@ -219,6 +221,53 @@ export function sweepNear(movement: Movement, x: number, y: number, radius: numb
   }
 
   return false;
+}
+
+export function sweepBodyGap(movement: Movement, x: number, y: number, heading: number): number {
+  const reach = 2 * Math.hypot(bodyHalfLengthMetres, bodyHalfWidthMetres);
+  let gap = Number.POSITIVE_INFINITY;
+
+  if (x < movement.minX - reach - 1 || x > movement.maxX + reach + 1 || y < movement.minY - reach - 1 || y > movement.maxY + reach + 1) {
+    return gap;
+  }
+
+  const count = movement.sweepX.length;
+
+  for (let index = 0; index < count; index += 1) {
+    const sx = movement.sweepX[index] ?? 0;
+    const sy = movement.sweepY[index] ?? 0;
+
+    if (Math.abs(sx - x) > reach + gap || Math.abs(sy - y) > reach + gap) {
+      continue;
+    }
+
+    const before = Math.max(0, index - 1);
+    const after = Math.min(count - 1, index + 1);
+    const sweepHeading = Math.atan2((movement.sweepY[after] ?? sy) - (movement.sweepY[before] ?? sy), (movement.sweepX[after] ?? sx) - (movement.sweepX[before] ?? sx));
+    gap = Math.min(gap, bodyGap(sx, sy, sweepHeading, x, y, heading));
+  }
+
+  return gap;
+}
+
+export function bodyGap(firstX: number, firstY: number, firstHeading: number, secondX: number, secondY: number, secondHeading: number): number {
+  let gap = Number.NEGATIVE_INFINITY;
+
+  for (const axis of [firstHeading, firstHeading + Math.PI / 2, secondHeading, secondHeading + Math.PI / 2]) {
+    const axisX = Math.cos(axis);
+    const axisY = Math.sin(axis);
+    const separation = Math.abs((secondX - firstX) * axisX + (secondY - firstY) * axisY);
+    gap = Math.max(gap, separation - bodyExtent(firstHeading, axisX, axisY) - bodyExtent(secondHeading, axisX, axisY));
+  }
+
+  return gap;
+}
+
+function bodyExtent(heading: number, axisX: number, axisY: number): number {
+  const along = Math.cos(heading) * axisX + Math.sin(heading) * axisY;
+  const across = -Math.sin(heading) * axisX + Math.cos(heading) * axisY;
+
+  return bodyHalfLengthMetres * Math.abs(along) + bodyHalfWidthMetres * Math.abs(across);
 }
 
 export function buildJunctionGeometry(network: RoadNetwork, junctionOverride?: (node: NodeGeometry, roads: number) => boolean): JunctionGeometry {

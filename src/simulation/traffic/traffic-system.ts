@@ -9,6 +9,7 @@ import {
   laneStride,
   movementPose,
   movementsConflict,
+  sweepBodyGap,
   sweepNear,
 } from './junctions';
 import type { CrossingEntry, JunctionGeometry, Movement } from './junctions';
@@ -159,6 +160,7 @@ const externalMatchMetres = 12;
 const spawnExternalClearance = 15;
 const exitRoomSpeedMps = 2.5;
 const crossingHeadingRadians = Math.PI / 4;
+const crossingBodyMarginMetres = 0.1;
 const junctionSlackMetres = 2;
 const stopSignReachMetres = 2;
 const oncomingPassMetres = 2.1;
@@ -2336,6 +2338,7 @@ export class TrafficSystem {
     distanceOnEdge: number,
     x: number,
     y: number,
+    heading: number,
   ): boolean {
     const movements: Movement[] = [];
     const nextIndex = route[routeIndex + 1];
@@ -2362,7 +2365,7 @@ export class TrafficSystem {
       return true;
     }
 
-    return movements.some((movement) => sweepNear(movement, x, y, stationaryFootprint));
+    return movements.some((movement) => sweepBodyGap(movement, x, y, heading) < crossingBodyMarginMetres);
   }
 
   private _waitingOnUs(index: number, ours: Movement): boolean {
@@ -2428,7 +2431,7 @@ export class TrafficSystem {
 
         const crossing = Math.abs(relative) > crossingHeadingRadians;
 
-        if (overshoot < 1 && lateralGap < 1.2 && (!crossing || this._crossingOnOurPath(route, lanes, entry, routeIndex, edge, projection.distance, other.x, other.y))) {
+        if (overshoot < 1 && lateralGap < 1.2 && (!crossing || this._crossingOnOurPath(route, lanes, entry, routeIndex, edge, projection.distance, other.x, other.y, other.heading))) {
           const along = travelled + projection.distance - fromDistance - lengthwise + 1;
 
           if (along > 0.2 && along <= horizon && (!best || along < best.distance)) {

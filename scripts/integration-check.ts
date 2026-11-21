@@ -95,6 +95,9 @@ const maxHoldSeconds = 120;
 const maxPredictionOvershootShare = 0.25;
 const phantomJunction = { inEdge: 1469, outEdge: 1471, crossEdge: 741, crossLaneOffset: 3.5, approachMeters: 60 };
 const phantomMaxLeadHoldSeconds = 5;
+const phantomCrossLaneOffsets = [3.5, 7];
+const crossingObstacleCase = { inEdge: 1469, outEdge: 1471, approachMeters: 60, offsetsMeters: [2.5, 3.0, 3.3], anglesDegrees: [60, 90], extraSeconds: 90 };
+const crossingObstacleId = 'stalled-crossing-car';
 const offEdgeStop = { edgeId: 56, x: -106.3, y: -353.8, heading: Math.PI, distance: 216.71, laneOffset: 8.75 };
 const offEdgeReleaseSeconds = 1.5;
 const farOffRouteMeters = 50;
@@ -849,8 +852,8 @@ function runCrossingYield(world: World, neural: IControlPolicyDescriptor | null,
   return stats;
 }
 
-function runPhantomJunction(world: World): IRunStats {
-  const label = 'phantom-lead junction';
+function runPhantomJunction(world: World, crossLaneOffset: number): IRunStats {
+  const label = `phantom-lead junction ${crossLaneOffset} m`;
   const simulation = createSimulation(world, null, 0);
   const monitor = new RunMonitor(world, simulation, label);
   const traffic = simulation.getTraffic();
@@ -865,7 +868,7 @@ function runPhantomJunction(world: World): IRunStats {
 
   monitor.scripted = {
     edge: world.edgeById(phantomJunction.crossEdge),
-    laneOffset: phantomJunction.crossLaneOffset,
+    laneOffset: crossLaneOffset,
     distance: crossLine.line - npcFrontMeters,
     speed: 0,
     exitDistance: Number.POSITIVE_INFINITY,
@@ -875,19 +878,111 @@ function runPhantomJunction(world: World): IRunStats {
     { edgeId: String(phantomJunction.outEdge), distanceAlongEdgeMeters: 30 },
   );
   const stepLimit = Math.round(rideTimeLimitSeconds / physicsStepSeconds);
+  let leadSightings = 0;
 
   while (decision.accepted && simulation.getSnapshot().state !== 'TRIP_COMPLETED' && monitor.getStats().steps < stepLimit) {
     monitor.step();
+
+    if (simulation.getSnapshot().isDriving && simulation.getTrafficLink()?.getLastResult()?.leadVehicle) {
+      leadSightings += 1;
+    }
   }
 
   const stats = monitor.getStats();
   record(
-    `${label}: robotaxi does not follow a car waiting at the cross street's line`,
-    simulation.getSnapshot().state === 'TRIP_COMPLETED' && stats.longestLeadHoldSeconds <= phantomMaxLeadHoldSeconds && stats.redEntries === 0,
-    `node 604, edge ${phantomJunction.inEdge} kerb lane past a car stopped at edge ${phantomJunction.crossEdge}'s line: longest lead hold ${stats.longestLeadHoldSeconds.toFixed(1)} s (limit ${phantomMaxLeadHoldSeconds} s), ${stats.redEntries} red entries, state ${simulation.getSnapshot().state}`,
+    `${label}: robotaxi never treats a car waiting at the cross street's line as a lead`,
+    simulation.getSnapshot().state === 'TRIP_COMPLETED' && leadSightings === 0 && stats.longestLeadHoldSeconds <= phantomMaxLeadHoldSeconds && stats.redEntries === 0,
+    `node 604, edge ${phantomJunction.inEdge} past a car stopped at edge ${phantomJunction.crossEdge}'s line ${crossLaneOffset} m right of its centreline: ${leadSightings} steps with a lead, longest lead hold ${stats.longestLeadHoldSeconds.toFixed(1)} s (limit ${phantomMaxLeadHoldSeconds} s), ${stats.redEntries} red entries, state ${simulation.getSnapshot().state}`,
   );
 
   return stats;
+}
+
+function crossingObstacleRide(world: World, obstacle: ExternalVehicle | null, limitSeconds: number): { closest: IBox | null; overlaps: number; minGap: number; completed: boolean; seconds: number } {
+  const simulation = createSimulation(world, null, 0);
+  const traffic = simulation.getTraffic();
+  const inEdge = world.edgeById(crossingObstacleCase.inEdge);
+  const node = world.nodeById(inEdge.to);
+
+  if (traffic && obstacle) {
+    const originalStep = traffic.step.bind(traffic);
+    traffic.step = (dtSimSeconds: number, external: readonly ExternalVehicle[]): void => originalStep(dtSimSeconds, [...external, obstacle]);
+  }
+
+  const decision = simulation.requestRide(
+    { edgeId: String(crossingObstacleCase.inEdge), distanceAlongEdgeMeters: inEdge.length - crossingObstacleCase.approachMeters },
+    { edgeId: String(crossingObstacleCase.outEdge), distanceAlongEdgeMeters: 30 },
+  );
+  const obstacleBox = obstacle ? bodyBox(obstacle.x, obstacle.y, obstacle.heading, npcCentreAheadMeters) : null;
+  const stepLimit = Math.round(limitSeconds / physicsStepSeconds);
+  let closest: IBox | null = null;
+  let closestDistance = Number.POSITIVE_INFINITY;
+  let overlaps = 0;
+  let minGap = Number.POSITIVE_INFINITY;
+  let steps = 0;
+
+  while (decision.accepted && simulation.getSnapshot().state !== 'TRIP_COMPLETED' && steps < stepLimit) {
+    simulation.advance(advancePerStepSeconds);
+    steps += 1;
+    const car = simulation.getSnapshot().car;
+    const taxiBox = bodyBox(car.x, car.y, car.heading, robotaxiCentreAheadMeters);
+    const toNode = Math.hypot(taxiBox.x - node.x, taxiBox.y - node.y);
+
+    if (toNode < closestDistance) {
+      closestDistance = toNode;
+      closest = taxiBox;
+    }
+
+    if (obstacleBox) {
+      minGap = Math.min(minGap, Math.hypot(taxiBox.x - obstacleBox.x, taxiBox.y - obstacleBox.y));
+
+      if (boxesOverlap(taxiBox, obstacleBox)) {
+        overlaps += 1;
+      }
+    }
+  }
+
+  return { closest, overlaps, minGap, completed: simulation.getSnapshot().state === 'TRIP_COMPLETED', seconds: steps * physicsStepSeconds };
+}
+
+function checkCrossingObstacles(world: World): void {
+  const reference = crossingObstacleRide(world, null, rideTimeLimitSeconds);
+  const through = reference.closest;
+
+  if (!through || !reference.completed) {
+    record('stalled car across the junction path is never overlapped', false, `reference ride through node 604 did not complete (${reference.seconds.toFixed(0)} s)`);
+
+    return;
+  }
+
+  const outcomes: string[] = [];
+  let overlaps = 0;
+
+  for (const angleDegrees of crossingObstacleCase.anglesDegrees) {
+    for (const offset of crossingObstacleCase.offsetsMeters) {
+      const heading = through.heading - Math.PI / 2 + ((90 - angleDegrees) * Math.PI) / 180;
+      const centreX = through.x + Math.cos(through.heading + Math.PI / 2) * offset;
+      const centreY = through.y + Math.sin(through.heading + Math.PI / 2) * offset;
+      const obstacle: ExternalVehicle = {
+        id: crossingObstacleId,
+        x: centreX - Math.cos(heading) * npcCentreAheadMeters,
+        y: centreY - Math.sin(heading) * npcCentreAheadMeters,
+        heading,
+        speed: 0,
+        length: 4.5,
+        width: 1.8,
+      };
+      const ride = crossingObstacleRide(world, obstacle, reference.seconds + crossingObstacleCase.extraSeconds);
+      overlaps += ride.overlaps;
+      outcomes.push(`${offset} m at ${angleDegrees} deg: ${ride.completed ? 'passed' : 'waited'}, ${ride.overlaps} overlapping samples`);
+    }
+  }
+
+  record(
+    'stalled car across the junction path is never overlapped',
+    overlaps === 0,
+    `car stalled across the robotaxi's path through node 604 (${crossingObstacleCase.inEdge}->${crossingObstacleCase.outEdge}), centre offset from the path: ${outcomes.join('; ')}`,
+  );
 }
 
 function checkOffEdgeStopSign(world: World): void {
@@ -971,9 +1066,10 @@ function main(): void {
   }
 
   const holdRuns = [...runs, runBrowserPacedDemo(world, neural, 'demo browser-paced neural')];
-  runs.push(runPhantomJunction(world));
+  runs.push(...phantomCrossLaneOffsets.map((offset) => runPhantomJunction(world, offset)));
   runs.push(runMutualWaitCase(world));
   checkOffEdgeStopSign(world);
+  checkCrossingObstacles(world);
 
   console.log(`\nTraffic on: seed ${trafficSeed}, ${vehicleCount} NPCs (set NPCS or pass a count), sampled every ${physicsStepSeconds} s physics step\n`);
   console.log('Run                        steps  overlaps  min ctr  signals  red  stop signs  real stops  crossings  conflicts  yield holds  red stops  lead stops  lead hold  any hold  fallbacks');
