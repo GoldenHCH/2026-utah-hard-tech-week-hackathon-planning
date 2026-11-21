@@ -18,7 +18,6 @@ export interface ISignalDelayParameters {
   slowdownShare: number;
   unforeseenStopSeconds: number;
   permissiveTurnSeconds: number;
-  yieldAllowanceSeconds: number;
 }
 
 export interface IControlledApproach {
@@ -35,7 +34,6 @@ export const defaultSignalDelayParameters: Readonly<ISignalDelayParameters> = {
   slowdownShare: 0.03,
   unforeseenStopSeconds: 2,
   permissiveTurnSeconds: 20,
-  yieldAllowanceSeconds: 2,
 };
 
 export function controlledApproaches(graph: IRoadGraph, trip: ITripFound, controlAt: ApproachControlLookup): IControlledApproach[] {
@@ -62,7 +60,7 @@ export function controlledApproaches(graph: IRoadGraph, trip: ITripFound, contro
 
     const kind = controlAt(edgeId);
 
-    if (kind === 'signals' || kind === 'stop' || kind === 'yield') {
+    if (kind === 'signals' || kind === 'stop') {
       approaches.push({ edgeId, kind, tripDistanceMeters: travelled, nextEdgeId: trip.edgeIds[index + 1] ?? null });
     }
   }
@@ -85,15 +83,9 @@ export function predictSignalDelaySeconds(
   const times = cumulativeTravelSeconds(profile);
   const totalFreeSeconds = times[times.length - 1] ?? 0;
   let delay = 0;
+  let margin = parameters.unforeseenStopSeconds * approaches.length;
 
   for (const approach of approaches) {
-    if (approach.kind === 'yield') {
-      delay += parameters.yieldAllowanceSeconds;
-      continue;
-    }
-
-    delay += parameters.unforeseenStopSeconds;
-
     if (approach.kind === 'stop') {
       delay += parameters.stopSignDelaySeconds;
       continue;
@@ -103,18 +95,19 @@ export function predictSignalDelaySeconds(
     const arrival = departAtSeconds + freeSeconds * (1 + parameters.slowdownShare) + delay;
     const wait = oracle.secondsUntilGreen(approach.edgeId, arrival);
 
+    if (approach.nextEdgeId !== null && oracle.isPermissiveTurn(approach.edgeId, approach.nextEdgeId)) {
+      margin += parameters.permissiveTurnSeconds;
+    }
+
     if (wait > 0) {
       delay += wait + parameters.stopLossSeconds + parameters.queueAllowanceSeconds;
-    } else {
-      delay += oracle.secondsUntilGreen(approach.edgeId, arrival - parameters.stopLossSeconds - parameters.queueAllowanceSeconds);
+      continue;
     }
 
-    if (approach.nextEdgeId !== null && oracle.isPermissiveTurn(approach.edgeId, approach.nextEdgeId)) {
-      delay += parameters.permissiveTurnSeconds;
-    }
+    delay += oracle.secondsUntilGreen(approach.edgeId, arrival - parameters.stopLossSeconds - parameters.queueAllowanceSeconds);
   }
 
-  return delay + parameters.slowdownShare * totalFreeSeconds;
+  return delay + margin + parameters.slowdownShare * totalFreeSeconds;
 }
 
 function tripLengthMeters(graph: IRoadGraph, trip: ITripFound): number {
